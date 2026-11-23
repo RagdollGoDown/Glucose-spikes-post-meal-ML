@@ -1,7 +1,8 @@
 """Load transformer_data, clean it, and build meal windows and targets.
 
-One example per food record: 12 h of CGM before the meal (15-min grid),
-the meal's nutrients, and glucose at +15 ... +120 min after the meal.
+One example per food record: 12 h of CGM ending at the last reading at or
+before the meal (15-min grid), the meal's nutrients, and glucose at
++15 ... +120 min after the meal time.
 """
 from pathlib import Path
 
@@ -13,6 +14,7 @@ STEP_S = 900                    # 15-min history grid
 HISTORY_STEPS = 48              # 12 h
 HORIZONS_MIN = [15, 30, 45, 60, 75, 90, 105, 120]
 MAX_GAP_S = 600                 # a real CGM reading must lie within 10 min of each grid point
+MAX_ANCHOR_AGE_S = 1200         # last pre-meal reading must be at most 20 min before the meal
 NUTRIENTS = ["energy_kcal_eaten", "carb_eaten", "fat_eaten", "protein_eaten",
              "fiber_eaten", "sugar_eaten", "alcohol_eaten", "sodium_eaten"]
 
@@ -41,7 +43,11 @@ def load_examples(splits=("train", "validation"), data_dir=DATA_DIR):
         if row.participant_id not in series:
             continue
         t, y = series[row.participant_id]
-        needed = row.meal_time_s + np.concatenate([hist_off, target_off])
+        # History ends at the last reading at/before the meal: no post-meal glucose leaks in.
+        i = np.searchsorted(t, row.meal_time_s, side="right") - 1
+        if i < 0 or row.meal_time_s - t[i] > MAX_ANCHOR_AGE_S:
+            continue
+        needed = np.concatenate([t[i] + hist_off, row.meal_time_s + target_off])
         if needed[0] < t[0] or needed[-1] > t[-1]:
             continue
         idx = np.clip(np.searchsorted(t, needed), 1, len(t) - 1)
@@ -60,7 +66,7 @@ def subset(d, mask):
 
 
 def _relative(d):
-    """Express glucose relative to the value at meal time; log-scale nutrients."""
+    """Express glucose relative to the last pre-meal reading; log-scale nutrients."""
     anchor = d["history"][:, -1:]
     return d["history"] - anchor, d["target"] - anchor, np.log1p(np.clip(d["meal"], 0, None)), anchor
 
