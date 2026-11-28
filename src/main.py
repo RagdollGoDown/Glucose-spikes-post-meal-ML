@@ -2,8 +2,9 @@ from src.data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
 )
-from src.models import PersistenceModel
+from src.models import PersistenceModel, RidgeRegressionModel, GradientBoostingModel
 from src.evaluate import rmse_per_horizon
+import time
 
 DATA_DIR = "transformer_data"
 
@@ -34,14 +35,28 @@ def main():
     # then denormalise once so RMSE is in mmol/L
     models = {
         'persistence': PersistenceModel(),
+        'ridge': RidgeRegressionModel(),
+        'boost': GradientBoostingModel()
     }
 
     for name, model in models.items():
+
+        print(f"--------------------------------------------------------------------{name}")
+
+        training_start = time.perf_counter()
         model.fit(train_X, train_y)
-        pred = denormalize(model.predict(validation_X), train_mean, train_std)
+
+        prediction_start = time.perf_counter()
+        pred_normalized = model.predict(validation_X)
+
+        elapsed = time.perf_counter()
+        print(f"{name} train time: {(prediction_start - training_start) * 1000:.3f} ms, "
+              f"prediction time: {(elapsed - prediction_start) * 1000:.3f} ms")
+
+        pred = denormalize(pred_normalized, train_mean, train_std)
         true = denormalize(validation_y, train_mean, train_std)
         rmse = rmse_per_horizon(pred, true)
-        print(f"{name} validation RMSE per horizon (mmol/L): {[round(x, 3) for x in rmse]}")
+        print(f"{name} validation RMSE per 15 min horizon (mmol/L): " + ", ".join(f"{x:.3f}" for x in rmse))
         print(f"{name} validation RMSE mean: {rmse.mean():.3f}")
 
 
