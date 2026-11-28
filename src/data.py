@@ -1,86 +1,176 @@
-"""Load transformer_data, clean it, and build meal windows and targets.
-
-One example per food record: 12 h of CGM ending at the last reading at or
-before the meal (15-min grid), the meal's nutrients, and glucose at
-+15 ... +120 min after the meal time.
-"""
-from pathlib import Path
-
-import numpy as np
 import pandas as pd
+import numpy as np
+from collections import Counter
 
-DATA_DIR = Path(__file__).resolve().parents[1] / "transformer_data"
-STEP_S = 900                    # 15-min history grid
-HISTORY_STEPS = 48              # 12 h
-HORIZONS_MIN = [15, 30, 45, 60, 75, 90, 105, 120]
-MAX_GAP_S = 600                 # a real CGM reading must lie within 10 min of each grid point
-MAX_ANCHOR_AGE_S = 1200         # last pre-meal reading must be at most 20 min before the meal
-NUTRIENTS = ["energy_kcal_eaten", "carb_eaten", "fat_eaten", "protein_eaten",
-             "fiber_eaten", "sugar_eaten", "alcohol_eaten", "sodium_eaten"]
+WINDOW_SIZE = 705 * 60  # 11h45 in seconds
+MAX_GAP_SIZE = 20 * 60  # 20 minutes in seconds
+NB_SAMPLES = 48
 
-
-def load_examples(splits=("train", "validation"), data_dir=DATA_DIR):
-    glucose = pd.read_csv(data_dir / "glucose.csv", keep_default_na=False,
-                          usecols=["participant_id", "time_s", "glucose_mmol_L"])
-    glucose["glucose_mmol_L"] = pd.to_numeric(glucose["glucose_mmol_L"], errors="coerce")
-    glucose = glucose.dropna().sort_values("time_s")
-
-    food = pd.read_csv(data_dir / "food.csv", keep_default_na=False,
-                       usecols=["participant_id", "meal_time_s"] + NUTRIENTS)
-    food = food.apply(lambda c: c if c.name == "participant_id" else pd.to_numeric(c, errors="coerce"))
-    food = food.dropna(subset=["meal_time_s"]).fillna(0.0)
-    meta = pd.read_csv(data_dir / "metadata.csv", usecols=["participant_id", "split"])
-    food = food.merge(meta, on="participant_id", validate="many_to_one")
-    food = food[food["split"].isin(splits)]
-
-    series = {pid: (g["time_s"].to_numpy(float), g["glucose_mmol_L"].to_numpy(float))
-              for pid, g in glucose.groupby("participant_id")}
-    hist_off = -STEP_S * np.arange(HISTORY_STEPS)[::-1]
-    target_off = np.array(HORIZONS_MIN) * 60.0
-
-    out = {"history": [], "meal": [], "target": [], "split": []}
-    for row in food.itertuples(index=False):
-        if row.participant_id not in series:
-            continue
-        t, y = series[row.participant_id]
-        # History ends at the last reading at/before the meal: no post-meal glucose leaks in.
-        i = np.searchsorted(t, row.meal_time_s, side="right") - 1
-        if i < 0 or row.meal_time_s - t[i] > MAX_ANCHOR_AGE_S:
-            continue
-        needed = np.concatenate([t[i] + hist_off, row.meal_time_s + target_off])
-        if needed[0] < t[0] or needed[-1] > t[-1]:
-            continue
-        idx = np.clip(np.searchsorted(t, needed), 1, len(t) - 1)
-        if np.minimum(t[idx] - needed, needed - t[idx - 1]).max() > MAX_GAP_S:
-            continue
-        values = np.interp(needed, t, y)
-        out["history"].append(values[:HISTORY_STEPS])
-        out["target"].append(values[HISTORY_STEPS:])
-        out["meal"].append([getattr(row, c) for c in NUTRIENTS])
-        out["split"].append(row.split)
-    return {k: np.asarray(v, dtype=None if k == "split" else np.float32) for k, v in out.items()}
+FOOD_COLUMNS = [
+    'participant_id', 'food_record_id', 'meal_time_s',
+    'energy_kcal_eaten', 'carb_eaten', 'fat_eaten', 'protein_eaten',
+    'fiber_eaten', 'sugar_eaten', 'alcohol_eaten',
+]
 
 
-def subset(d, mask):
-    return {k: v[mask] for k, v in d.items()}
+def extract_history_window(times, values, start_time, end_time):
+    """Return (window, None) on success, or (None, reason) when the check fails."""
+    start = np.searchsorted(times, start_time)
+    end = np.searchsorted(times, end_time, side='right')
+
+    raw_window_times, raw_window_values = times[start:end], values[start:end]
+
+    # don't count the rows with gaps too big (we choose 20 min as a limit)
+    if len(raw_window_times) <= 1:
+        return None, 'history: fewer than 2 readings'
+    if np.diff(raw_window_times).max() > MAX_GAP_SIZE:
+        return None, 'history: interior gap'
+    if raw_window_times[0] - start_time > MAX_GAP_SIZE:
+        return None, 'history: first reading too late'
+    if end_time - raw_window_times[-1] > MAX_GAP_SIZE:
+        return None, 'history: last reading too early'
+
+    # Interpolate to 15 min increments
+    grid = np.linspace(start_time, end_time, NB_SAMPLES)
+    return np.interp(grid, raw_window_times, raw_window_values), None
 
 
-def _relative(d):
-    """Express glucose relative to the last pre-meal reading; log-scale nutrients."""
-    anchor = d["history"][:, -1:]
-    return d["history"] - anchor, d["target"] - anchor, np.log1p(np.clip(d["meal"], 0, None)), anchor
+def extract_target_window(times, values, meal_time):
+    """Return (window, None) on success, or (None, reason) when the check fails."""
+    # Target times: 15, 30, ..., 120 min after the meal
+    target_times = np.arange(1, 9) * 900 + meal_time
+
+    # Index of the first real reading at or after each target
+    after = np.searchsorted(times, target_times)
+
+    for target, i in zip(target_times, after):
+        if i == 0:
+            return None, 'target: no reading before'
+        if i == len(times):
+            return None, 'target: no reading after'
+        if target - times[i - 1] > MAX_GAP_SIZE:
+            return None, 'target: reading before too early'
+        if times[i] - target > MAX_GAP_SIZE:
+            return None, 'target: reading after too late'
+
+    # Every target is bracketed by real readings, so interpolation is safe
+    return np.interp(target_times, times, values), None
 
 
-def fit_scaler(train):
-    hist, y, meal, anchor = _relative(train)
-    return {"h": float(hist.std()), "y": float(y.std()),
-            "m_mean": meal.mean(0).tolist(), "m_std": (meal.std(0) + 1e-6).tolist(),
-            "a_mean": float(anchor.mean()), "a_std": float(anchor.std())}
+def get_food_windows(glucose, meals):
+    """
+    Build the history and target windows for each meal.
+
+    Args:
+        glucose (pd.DataFrame): glucose readings with participant_id, time_s
+            and glucose_mmol_L, sorted by time_s.
+        meals (pd.DataFrame): merged meal table with time_s (anchor time),
+            meal_time_s, food_record_id and split, already filtered to
+            valid anchors.
+
+    Returns:
+        food_windows (dict): food_record_id -> {'split', 'history_window', 'target_window'}
+    """
+    food_windows = {}
+    failures = Counter()
+
+    for pid, g in glucose.groupby('participant_id'):
+        times = g['time_s'].to_numpy()
+        values = g['glucose_mmol_L'].to_numpy()
+        participant_meals = meals[meals['participant_id'] == pid].sort_values('meal_time_s')
+
+        for _, meal in participant_meals.iterrows():
+            anchor_time = meal['time_s']
+
+            history, reason = extract_history_window(times, values, anchor_time - WINDOW_SIZE, anchor_time)
+            if reason is not None:
+                failures[reason] += 1
+                continue
+
+            target, reason = extract_target_window(times, values, meal['meal_time_s'])
+            if reason is not None:
+                failures[reason] += 1
+                continue
+
+            food_windows[meal['food_record_id']] = {
+                'split': meal['split'],
+                'history_window': history,
+                'target_window': target,
+            }
+
+    for reason, count in sorted(failures.items()):
+        print(f"  {reason}: {count}")
+
+    return food_windows
 
 
-def transform(d, s):
-    """Return scaled (history, meal features, target deltas). Multiply targets by s['y'] for mmol/L."""
-    hist, y, meal, anchor = _relative(d)
-    meal = np.concatenate([(meal - np.array(s["m_mean"])) / np.array(s["m_std"]),
-                           (anchor - s["a_mean"]) / s["a_std"]], axis=1)
-    return (hist / s["h"]).astype(np.float32), meal.astype(np.float32), (y / s["y"]).astype(np.float32)
+def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_file_path):
+    """
+    Load glucose and meal data and build the windows for Cohort B.
+
+    Only Cohort B participants with split 'train' or 'validation' are used.
+    Cohort C is never loaded.
+
+    Only meals with a valid anchor get windows (food_windows). A valid anchor is a
+    glucose reading no more than 20 minutes before the meal.
+
+    Returns:
+        train_meals (dict): participant_id -> DataFrame of that participant's
+            training meals, valid anchor or not, in time order (for prior-meal features).
+        validation_meals (dict): same for validation participants.
+        food_windows (dict): food_record_id -> {'split', 'history_window', 'target_window'},
+            for valid-anchor meals with both windows.
+    """
+    # CODE FROM THE DATASET README
+    glucose = pd.read_csv(glucose_file_path, keep_default_na=False)
+    food = pd.read_csv(food_file_path, keep_default_na=False)
+    metadata = pd.read_csv(metadata_file_path, keep_default_na=False)
+    calendar = pd.read_csv(calendar_file_path)  # not used yet
+
+    # Development participants: Cohort B, train or validation
+    dev = metadata.loc[
+        (metadata['cohort'] == 'cohort_b') & metadata['split'].isin(['train', 'validation']),
+        ['participant_id', 'split'],
+    ]
+
+    print(f"Cohort C removal count : {len(metadata)- len(dev)}")
+
+    # Glucose: keep dev participants, numeric columns (split is attached to food instead)
+    glucose = glucose.merge(dev, on='participant_id', how='inner', validate='many_to_one')
+    glucose['time_s'] = pd.to_numeric(glucose['time_s'])
+    glucose['glucose_mmol_L'] = pd.to_numeric(glucose['glucose_mmol_L'])
+    glucose = glucose[['participant_id', 'time_s', 'glucose_mmol_L']].sort_values('time_s')
+
+    # Food: keep dev participants and attach their split, so no dev meal loses it
+    food = food.loc[food['participant_id'].isin(dev['participant_id']), FOOD_COLUMNS]
+    food = food.merge(dev, on='participant_id', how='inner')
+    food['meal_time_s'] = pd.to_numeric(food['meal_time_s'])
+    food = food.sort_values('meal_time_s')
+
+    # Latest glucose reading at or before each meal, per participant
+    meals_with_anchor = pd.merge_asof(
+        food, glucose,
+        left_on='meal_time_s', right_on='time_s',
+        by='participant_id', direction='backward',
+    )
+
+    # Meals whose anchor reading is too old get no windows
+    meals_with_anchor['valid_anchor'] = (meals_with_anchor['meal_time_s'] - meals_with_anchor['time_s']) <= MAX_GAP_SIZE
+    valid_anchor_meals = meals_with_anchor[meals_with_anchor['valid_anchor']]
+
+    print(f"Failed anchor check : {len(meals_with_anchor)- len(valid_anchor_meals)}")
+
+    food_windows = get_food_windows(glucose, valid_anchor_meals)
+
+    print(f"Removed by history or target check : {len(valid_anchor_meals) - len(food_windows)}")
+
+    # All dev meals, valid anchor or not, for prior-meal features.
+    # merge_asof keeps the meal table's time order, so each group is already chronological.
+    train_meals = {
+        pid: g for pid, g in meals_with_anchor[meals_with_anchor['split'] == 'train'].groupby('participant_id')
+    }
+    validation_meals = {
+        pid: g for pid, g in meals_with_anchor[meals_with_anchor['split'] == 'validation'].groupby('participant_id')
+    }
+
+    return train_meals, validation_meals, food_windows

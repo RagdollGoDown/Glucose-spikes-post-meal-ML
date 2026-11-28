@@ -20,7 +20,7 @@ bottom. Entries are never deleted: a replaced decision is marked
 
 ### D-001: Initial pipeline choices
 - Date: 2026-11-23 (recorded retroactively)
-- Status: Adopted, not yet justified individually
+- Status: Superseded by D-006 (was: Adopted, not yet justified individually)
 - Commit: c84c56f
 - Decision: one example per food record; 12 h CGM history on a 15-min grid
   (48 steps); targets at +15, +30, ..., +120 min after the meal; each grid point
@@ -32,8 +32,8 @@ bottom. Entries are never deleted: a replaced decision is marked
 
 ### D-002: History ends at the last reading at or before the meal (causal anchor)
 - Date: 2026-11-23
-- Status: Adopted
-- Commit: pending (on top of c84c56f)
+- Status: Superseded by D-006 (code removed; the rule still applies to the new pipeline)
+- Commit: b03961a
 - Decision: the anchor is the last real CGM reading at or before `meal_time_s`, and
   the history grid ends there. Targets stay at meal time + h, relative to that anchor.
 - Why: the history used to end exactly at meal time, interpolated between the
@@ -56,8 +56,8 @@ bottom. Entries are never deleted: a replaced decision is marked
 
 ### D-003: Skip meals whose last pre-meal reading is over 20 min old
 - Date: 2026-11-23
-- Status: Adopted
-- Commit: pending (on top of c84c56f)
+- Status: Superseded by D-006 (code removed; the stale-anchor problem still applies)
+- Commit: b03961a
 - Decision: `MAX_ANCHOR_AGE_S = 1200`.
 - Why: after a CGM gap, the "last reading before the meal" can be hours old and
   would be a wrong anchor. Normal spacing is 900 s (96% of intervals); 99% are
@@ -66,8 +66,8 @@ bottom. Entries are never deleted: a replaced decision is marked
 
 ### D-004: Keep targets interpolated at meal time + h
 - Date: 2026-11-23
-- Status: Adopted
-- Commit: pending (on top of c84c56f)
+- Status: Superseded by D-006
+- Commit: b03961a
 - Decision: targets are glucose interpolated at meal time + h, not readings at
   anchor time + h.
 - Why: the alternative uses more real readings but makes the meal happen 0–15 min
@@ -78,32 +78,184 @@ bottom. Entries are never deleted: a replaced decision is marked
   reading; with anchor-time targets it would be 84.5%. Impact on RMSE not measured;
   expected to be small and mostly at +15 min.
 
+### D-005: Report results separately for meals followed by another meal within 120 min
+- Date: 2026-11-23
+- Status: Superseded by D-006
+- Commit: never committed (the code was removed in the D-006 rewrite; entry restored
+  2026-11-28 from the uncommitted working copy)
+- Decision: `load_examples` stores `next_meal_min` (minutes to the participant's
+  next food record) for analysis only; it is future information and never a model
+  input. `src.evaluate` prints RMSE for all meals, for meals with no other meal
+  within 120 min, and for meals with one. The example set is unchanged (55,558).
+- Why: the dataset README asks to audit additional meals in the target window, and
+  the overall mean hides how they affect each horizon.
+- Evidence (Cohort B validation, 3-epoch transformer checkpoint, RMSE mmol/L):
+  47.6% of validation meals (46.8% train) have another meal within 120 min.
+
+  | | isolated (3,251) | followed (2,950) |
+  |---|---|---|
+  | Persistence +15 / +120 / mean | 0.689 / 1.084 / 1.145 | 0.636 / 1.159 / 1.085 |
+  | Ridge +15 / +120 / mean | 0.504 / 0.786 / 0.807 | 0.488 / 0.874 / 0.802 |
+  | Transformer +15 / +120 / mean | 0.550 / 0.775 / 0.796 | 0.546 / 0.865 / 0.805 |
+
+  Followed meals are about 0.09 mmol/L (~11%) worse at +105/+120 min but better at
+  +15 to +60 min, so the means are almost equal. The groups also differ in other
+  ways (e.g. meal size or type), so the gap is not purely caused by the next meal.
+
+### D-006: Rewrite the pipeline from scratch
+- Date: 2026-11-28
+- Status: Adopted
+- Commit: pending (on top of e5adf30)
+- Decision: `src/models.py`, `src/train.py` and `src/evaluate.py` are removed and
+  `src/data.py` is being rewritten, so the team designs each step deliberately.
+  D-001 to D-005 describe the previous pipeline and are superseded; the rules in
+  D-002 (no post-meal glucose in the inputs) and D-003 (no stale anchor) still
+  apply to the new one. New design choices get their own entries when they are
+  implemented.
+- Why: the previous code was written before its choices were discussed, so they
+  were never justified individually (see D-001).
+- Evidence: not measured. Results quoted in D-002 to D-005 and in O-3 come from
+  the previous pipeline (commits b03961a / e5adf30) and are not reproducible from
+  the current tree.
+
+### D-007: Start with absolute glucose, standardised with one train-only scale
+- Date: 2026-11-28
+- Status: Adopted (planned, not implemented yet)
+- Commit: pending
+- Decision: history values and targets are absolute glucose (mmol/L), standardised
+  with a single mean and standard deviation computed on Cohort B train and applied
+  unchanged to validation (and later test / Cohort C). RMSE is reported in mmol/L.
+- Why: simplest baseline to implement first. Alternative, to test next: values
+  relative to the anchor (last pre-meal reading), so the model predicts the change
+  and predicting 0 equals persistence, with the anchor given as a separate input.
+  The change is what the task asks for, so the relative version is expected to
+  learn more easily; this is not measured yet.
+- Evidence: not measured.
+
+### D-008: Core nutrients: clip negatives to 0, log1p, standardise per nutrient
+- Date: 2026-11-28
+- Status: Adopted (planned, not implemented yet)
+- Commit: pending
+- Decision: the 7 core nutrients (`energy_kcal_eaten`, `carb_eaten`, `fat_eaten`,
+  `protein_eaten`, `fiber_eaten`, `sugar_eaten`, `alcohol_eaten`) have negative
+  values clipped to 0, then `log1p`, then are standardised per nutrient with
+  Cohort B train mean and standard deviation.
+- Why: nutrients are right-skewed (many small meals, few very large ones); `log1p`
+  compresses the tail and keeps zeros at 0. Per-nutrient standardisation puts kcal
+  and grams on the same scale. Negatives are data errors and break `log1p` below
+  -1; clipping keeps the meal instead of dropping it. Alternatives: drop those
+  meals, or treat the value as missing with an indicator.
+- Evidence: 48 of 91,482 food records have a negative core nutrient (kcal 12, carb
+  5, fat 22, protein 16, fiber 8, sugar 13, alcohol 1); no core nutrient is missing.
+  Impact on RMSE not measured; expected to be negligible at this count.
+
+### D-009: Transformer input: one glucose value per 15-min token, learned positions
+- Date: 2026-11-28
+- Status: Adopted (planned, not implemented yet; proposal for team review)
+- Commit: pending
+- Decision: the 48 CGM tokens are ordered chronologically (slot 0 = 11h45 before
+  the anchor, slot 47 = the anchor, the last reading at or before the meal). Each
+  token carries one standardised glucose value (D-007), mapped to the model width by
+  a linear layer. A learned position vector per slot is added. No mask is needed
+  because `is_valid` keeps only meals with all 48 grid points filled. No slope or
+  other per-token features (glucose only).
+- Why: learned position vectors are one table row per slot, so the numbering is a
+  convention and counting forward is chosen for readability; the anchor is always in
+  the same slot either way. Glucose only is the simplest input and the one the team
+  chose; the slope alternative is not tested.
+- Evidence: not measured.
+
+### D-010: Exclude meals whose 11h45 history is incomplete
+- Date: 2026-11-28
+- Status: Adopted (implemented; proposal for team review)
+- Commit: pending
+- Decision: a meal gets a history window only if the readings in the 11h45 before
+  its anchor pass the `is_valid` rules: at least 2 readings, no gap over 20 min
+  between consecutive readings, the first reading at most 20 min after the window
+  start, and the last reading (the anchor) in place. Meals failing this are left out
+  of `food_windows`, but stay in the per-participant meal tables for prior-meal
+  features (O-3).
+- Why: the model input is a fixed 48-step history (D-009), so a meal without it has no
+  complete input. Padding or masking the missing steps would be a different design
+  and is not decided (O-9).
+- Evidence (current pipeline, 67,345 dev meals with a valid anchor):
+  - History check removed 11,006: interior gap 5,685, first reading more than 20 min
+    after the window start 5,180, fewer than 2 readings 141.
+  - Target check then removed 692 of the 56,339 meals that passed it: reading after
+    the target too late 581, reading before too early 85, no reading after 26.
+  - Windows kept: 55,647.
+  - Failed anchor check: 57 meals. Cohort C removed: 145 participants.
+  - Not measured: whether the start-of-window losses bias the sample towards later
+    meals (O-9).
+
 ---
 
 ## Open questions
+
+O-1 to O-7 were written against the previous pipeline (see D-006); the data facts
+in them still hold, but references to code may not.
 
 - **O-1: Other meals in the target window.** 45.6% of food records have another
   record in the next 120 min, so their target includes a response the model
   can't see. Options: flag or count them and report isolated meals separately.
   Required by the dataset README ("audit additional meals in the target window").
+  Update 2026-11-23: audit done in D-005. Still open: whether to also train and/or
+  evaluate on isolated meals only (a cleaner "response to this meal" target, but it
+  changes the example set and halves it).
 - **O-2: Meal grouping.** 5% of records come less than 35 min after the previous
   one and may be parts of one meal (drink, dessert). Need a merge rule, e.g. merge
   records within 30 min, before O-3.
+  Update 2026-11-23: no two food records of a participant are less than 30.0 min
+  apart, so the upstream export seems to already merge food logged within ~30 min
+  (`combined_name` holds lists of foods). Open: is 30 min the right window, or
+  should records up to e.g. 45 min apart be merged (starter and dessert)? Confirm
+  with the supervisor.
 - **O-3: Prior-meal features.** Proposed: time since the previous meal, its carbs
   and kcal, and total carbs/kcal in the last 2–4 h, added to the meal features so
   that ridge and the transformer get the same information. Later option: nutrient
   channels in the CGM history. Assumption to state: past meals are known at the
   time of the current meal (submission times are unavailable).
+  Interim results (2026-11-23, previous pipeline, seed 0 only, see
+  `notes/2026-11-23-session.md`): mean validation RMSE ridge A 0.805 / B 0.795 /
+  C 0.792 / D 0.790, transformer A 0.786 / B 0.766 / C 0.768 / D 0.769. Not decided.
+  Update 2026-11-28: prior meals contribute only their nutrients and time, never
+  their glucose (a prior meal's post-meal CGM can extend past the current meal).
+  Prior meals come from all food records, including meals whose own CGM window is
+  unusable.
 - **O-4: Nutrient cleaning.** Negative values in 5–25 records per core nutrient
   (76 for salt) are currently clipped to 0; 4,905 records have 0 kcal, and the
   README warns zeros may be earlier filling, not real absence.
+  Update 2026-11-28: negatives decided in D-008 (clip to 0). Zeros kept for now: of
+  the 4,905 zero-kcal records, 4,886 also have 0 carbs, fat and protein, and 4,858
+  have a positive eaten quantity. Asked the supervisor (`notes/supervisor_questions.md`).
 - **O-5: Timestamp disagreements.** 478 records have
   `local_time_disagreement_minutes` ≠ 0 (60 or 540 min). Drop them or align them
   deliberately. Overall alignment looks right: the mean glucose curve is flat
   before the meal and peaks at +45 min.
+  Update 2026-11-28: of 91,482 records, 91,004 have disagreement 0 and 478 do not.
+  All non-zero values are whole hours: +60 (181), −60 (83), +540 (136), +420 (43),
+  +360 (16), +300 (12), −120 (7), consistent with DST or time-zone shifts (e.g.
+  travel). `timestamp_parse_failed` and `reported_timestamp_parse_failed` are False
+  for every record. Kept for now; ask the supervisor which time is the true eating
+  time for these records.
 - **O-6: Anchor age as a feature.** Minutes between the last reading and the meal
   (0–15) could help at +15 min, where ridge (0.496) currently beats the
   transformer (0.548).
 - **O-7: Training setup.** The checkpoint stores no model hyperparameters, the
   last epoch is saved rather than the best validation epoch, and the logged
   train loss is from the last mini-batch only.
+- **O-8: Target timing.** (2026-11-28) Planned: targets are glucose interpolated at
+  meal time + 15 ... 120 min, valid only if every target time has a real reading on
+  each side at most 20 min apart. Alternative: the next 8 readings after the meal,
+  which makes "+15" anywhere in +1 ... +15 min. To confirm with the supervisor
+  (`notes/supervisor_questions.md`).
+- **O-9: Incomplete 11h45 history.** D-010 excludes 11,006 of 67,345 meals with a
+  valid anchor, mostly for an interior gap over 20 min (5,685) or a first reading
+  more than 20 min after the window start (5,180). The start-of-window losses may
+  cluster at the start of each recording (not yet checked). Questions for the
+  supervisor:
+  1. Can an interior gap be bridged (interpolated, or masked in the model) instead of
+     dropping the meal? Affects 5,685 meals.
+  2. Must the history cover the full 11h45, or can a meal be kept with a shorter
+     history, its missing steps padded and masked? Affects 5,180 meals (first reading
+     too late); 141 more have fewer than 2 readings in the window.
