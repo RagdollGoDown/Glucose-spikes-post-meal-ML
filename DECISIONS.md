@@ -188,6 +188,21 @@ bottom. Entries are never deleted: a replaced decision is marked
   - Not measured: whether the start-of-window losses bias the sample towards later
     meals (O-9).
 
+### D-011: Standardise with the statistics of the train windows
+- Date: 2026-11-28
+- Status: Adopted (implementation pending; proposal for team review)
+- Commit: pending
+- Decision: one mean and one standard deviation, computed from the history and target
+  values of the train-split windows (mmol/L), are applied unchanged to validation
+  and any later test set. Predictions are converted back to mmol/L before RMSE is
+  computed. This refines D-007, which said "computed on Cohort B train" without
+  saying whether that means raw readings or windows.
+- Why: the model sees the windows, so the statistics come from the same values. Raw
+  train readings were the alternative; they differ slightly because the windows
+  cover only valid meals.
+- Evidence: not measured. The difference between the two sets of statistics has not
+  been computed.
+
 ---
 
 ## Open questions

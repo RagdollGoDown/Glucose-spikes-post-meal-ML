@@ -193,3 +193,25 @@ def windows_to_arrays(food_windows, split):
     X = np.stack([food_windows[k]['history_window'] for k in meal_ids])
     y = np.stack([food_windows[k]['target_window'] for k in meal_ids])
     return meal_ids, X, y
+
+
+def extract_normalisation_stats(X,y):
+    """
+    Mean and standard deviation of all history and target values (mmol/L).
+    """
+    values = np.concatenate([X.ravel(), y.ravel()])
+
+    if len(values) == 0:
+        return 0,0
+
+    return values.mean(), values.std()
+
+
+def normalize(x, mean, std):
+    """Standardise values with a given mean and standard deviation."""
+    return (x - mean) / std
+
+
+def denormalize(x, mean, std):
+    """Convert standardised values back to mmol/L."""
+    return x * std + mean

@@ -1,4 +1,9 @@
-from src.data import load_data, windows_to_arrays
+from src.data import (
+    load_data, windows_to_arrays, extract_normalisation_stats,
+    normalize, denormalize,
+)
+from src.models import PersistenceModel
+from src.evaluate import rmse_per_horizon
 
 DATA_DIR = "transformer_data"
 
@@ -13,11 +18,31 @@ def main():
     print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
     print(f"food windows: {len(food_windows)}")
 
-    for split in ['train', 'validation']:
-        meal_ids, X, y = windows_to_arrays(food_windows, split)
-        print(f"{split}: {len(meal_ids)} meals, history {X.shape}, target {y.shape}")
+    train_meal_ids, train_X, train_y = windows_to_arrays(food_windows, 'train')
+    print(f"train: {len(train_meal_ids)} meals, history {train_X.shape}, target {train_y.shape}")
+    validation_meal_ids, validation_X, validation_y = windows_to_arrays(food_windows, 'validation')
+    print(f"validation: {len(validation_meal_ids)} meals, history {validation_X.shape}, target {validation_y.shape}")
 
-        
+    # We normalize by the training data as doing it by validation data is a leakage
+    train_mean, train_std = extract_normalisation_stats(train_X, train_y)
+    print(f"normalisation stats (train, mmol/L): mean {train_mean:.4f}, std {train_std:.4f}")
+
+    train_X, train_y = normalize(train_X, train_mean, train_std), normalize(train_y, train_mean, train_std)
+    validation_X, validation_y = normalize(validation_X, train_mean, train_std), normalize(validation_y, train_mean, train_std)
+
+    # Each model: fit on normalised train, predict normalised validation,
+    # then denormalise once so RMSE is in mmol/L
+    models = {
+        'persistence': PersistenceModel(),
+    }
+
+    for name, model in models.items():
+        model.fit(train_X, train_y)
+        pred = denormalize(model.predict(validation_X), train_mean, train_std)
+        true = denormalize(validation_y, train_mean, train_std)
+        rmse = rmse_per_horizon(pred, true)
+        print(f"{name} validation RMSE per horizon (mmol/L): {[round(x, 3) for x in rmse]}")
+        print(f"{name} validation RMSE mean: {rmse.mean():.3f}")
 
 
 if __name__ == "__main__":
