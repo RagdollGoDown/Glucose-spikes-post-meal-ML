@@ -1,4 +1,4 @@
-from src.data import load_data
+from src.data import load_data, windows_to_arrays
 
 DATA_DIR = "transformer_data"
 
@@ -10,9 +10,15 @@ def main():
         f"{DATA_DIR}/calendar.csv.gz",
     )
 
-    print(f"train meals: {len(train_meals)}, validation meals: {len(validation_meals)}")
+    print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
     print(f"food windows: {len(food_windows)}")
-    
+
+    for split in ['train', 'validation']:
+        meal_ids, X, y = windows_to_arrays(food_windows, split)
+        print(f"{split}: {len(meal_ids)} meals, history {X.shape}, target {y.shape}")
+
+        
+
 
 if __name__ == "__main__":
     main()

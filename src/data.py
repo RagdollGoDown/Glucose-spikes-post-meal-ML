@@ -174,3 +174,22 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_fi
     }
 
     return train_meals, validation_meals, food_windows
+
+
+def windows_to_arrays(food_windows, split):
+    """
+    Stack the windows of one split into arrays (values in mmol/L, not standardised yet).
+
+    Returns:
+        meal_ids (list): food_record_id for each row, in the same order as X and y.
+        X (np.ndarray): history windows, shape (n, NB_SAMPLES).
+        y (np.ndarray): target windows at +15 ... +120 min, shape (n, 8).
+    """
+    meal_ids = [k for k, v in food_windows.items() if v['split'] == split]
+
+    if not meal_ids:
+        return meal_ids, np.empty((0, NB_SAMPLES)), np.empty((0, 8))
+
+    X = np.stack([food_windows[k]['history_window'] for k in meal_ids])
+    y = np.stack([food_windows[k]['target_window'] for k in meal_ids])
+    return meal_ids, X, y
