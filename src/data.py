@@ -197,14 +197,16 @@ def windows_to_arrays(food_windows, split):
     return meal_ids, X, y
 
 
-def extract_normalisation_stats(X,y):
+def extract_normalisation_stats(X, y):
     """
     Mean and standard deviation of all history and target values (mmol/L).
+
+    Raises ValueError if there are no values, since a zero std would break normalize().
     """
     values = np.concatenate([X.ravel(), y.ravel()])
 
     if len(values) == 0:
-        return 0,0
+        raise ValueError("extract_normalisation_stats: no values to compute statistics from")
 
     return values.mean(), values.std()
 
