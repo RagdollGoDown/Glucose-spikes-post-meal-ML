@@ -168,14 +168,14 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_fi
 
     # All dev meals, valid anchor or not, for prior-meal features.
     # merge_asof keeps the meal table's time order, so each group is already chronological.
-    train_meals = {
-        pid: g for pid, g in meals_with_anchor[meals_with_anchor['split'] == 'train'].groupby('participant_id')
-    }
-    validation_meals = {
-        pid: g for pid, g in meals_with_anchor[meals_with_anchor['split'] == 'validation'].groupby('participant_id')
+    meals_by_split = {
+        split: {
+            pid: g for pid, g in meals_with_anchor[meals_with_anchor['split'] == split].groupby('participant_id')
+        }
+        for split in ['train', 'validation']
     }
 
-    return train_meals, validation_meals, food_windows
+    return meals_by_split['train'], meals_by_split['validation'], food_windows
 
 
 def windows_to_arrays(food_windows, split):
