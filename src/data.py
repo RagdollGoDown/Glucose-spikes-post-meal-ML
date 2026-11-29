@@ -106,7 +106,7 @@ def get_food_windows(glucose, meals):
     return food_windows
 
 
-def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_file_path):
+def load_data(glucose_file_path, food_file_path, metadata_file_path):
     """
     Load glucose and meal data and build the windows for Cohort B.
 
@@ -127,7 +127,6 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_fi
     glucose = pd.read_csv(glucose_file_path, keep_default_na=False)
     food = pd.read_csv(food_file_path, keep_default_na=False)
     metadata = pd.read_csv(metadata_file_path, keep_default_na=False)
-    calendar = pd.read_csv(calendar_file_path)  # not used yet
 
     # Development participants: Cohort B, train or validation
     dev = metadata.loc[
@@ -157,8 +156,8 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_fi
     ).rename(columns={'time_s': 'anchor_time_s'})
 
     # Meals whose anchor reading is too old get no windows
-    meals_with_anchor['valid_anchor'] = (meals_with_anchor['meal_time_s'] - meals_with_anchor['anchor_time_s']) <= MAX_GAP_SIZE
-    valid_anchor_meals = meals_with_anchor[meals_with_anchor['valid_anchor']]
+    has_valid_anchor = (meals_with_anchor['meal_time_s'] - meals_with_anchor['anchor_time_s']) <= MAX_GAP_SIZE
+    valid_anchor_meals = meals_with_anchor[has_valid_anchor]
 
     print(f"Failed anchor check : {len(meals_with_anchor)- len(valid_anchor_meals)}")
 

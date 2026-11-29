@@ -20,7 +20,6 @@ def main():
         f"{DATA_DIR}/glucose.csv",
         f"{DATA_DIR}/food.csv",
         f"{DATA_DIR}/metadata.csv",
-        f"{DATA_DIR}/calendar.csv.gz",
     )
 
     print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
@@ -57,9 +56,9 @@ def main():
         prediction_start = time.perf_counter()
         pred_normalized = model.predict(validation_X)
 
-        elapsed = time.perf_counter()
+        prediction_end = time.perf_counter()
         print(f"{name} train time: {(prediction_start - training_start) * 1000:.3f} ms, "
-              f"prediction time: {(elapsed - prediction_start) * 1000:.3f} ms")
+              f"prediction time: {(prediction_end - prediction_start) * 1000:.3f} ms")
 
         pred = denormalize(pred_normalized, train_mean, train_std)
         true = denormalize(validation_y, train_mean, train_std)
