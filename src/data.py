@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from collections import Counter
 
-WINDOW_SIZE = 705 * 60  # 11h45 in seconds
+HISTORY_S = (11 * 60 + 45) * 60  # 11h45 of CGM history before the anchor, in seconds
 MAX_GAP_SIZE = 20 * 60  # 20 minutes in seconds
 NB_SAMPLES = 48  # history grid points: 12 h at 15 min steps (incl. the anchor)
 N_HORIZONS = 8  # target horizons: +15 ... +120 min
@@ -66,7 +66,7 @@ def get_food_windows(glucose, meals):
     Args:
         glucose (pd.DataFrame): glucose readings with participant_id, time_s
             and glucose_mmol_L, sorted by time_s.
-        meals (pd.DataFrame): merged meal table with time_s (anchor time),
+        meals (pd.DataFrame): merged meal table with anchor_time_s (anchor time),
             meal_time_s, food_record_id and split, already filtered to
             valid anchors.
 
@@ -82,9 +82,9 @@ def get_food_windows(glucose, meals):
         participant_meals = meals[meals['participant_id'] == pid].sort_values('meal_time_s')
 
         for _, meal in participant_meals.iterrows():
-            anchor_time = meal['time_s']
+            anchor_time = meal['anchor_time_s']
 
-            history, reason = extract_history_window(times, values, anchor_time - WINDOW_SIZE, anchor_time)
+            history, reason = extract_history_window(times, values, anchor_time - HISTORY_S, anchor_time)
             if reason is not None:
                 failures[reason] += 1
                 continue
@@ -154,10 +154,10 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path, calendar_fi
         food, glucose,
         left_on='meal_time_s', right_on='time_s',
         by='participant_id', direction='backward',
-    )
+    ).rename(columns={'time_s': 'anchor_time_s'})
 
     # Meals whose anchor reading is too old get no windows
-    meals_with_anchor['valid_anchor'] = (meals_with_anchor['meal_time_s'] - meals_with_anchor['time_s']) <= MAX_GAP_SIZE
+    meals_with_anchor['valid_anchor'] = (meals_with_anchor['meal_time_s'] - meals_with_anchor['anchor_time_s']) <= MAX_GAP_SIZE
     valid_anchor_meals = meals_with_anchor[meals_with_anchor['valid_anchor']]
 
     print(f"Failed anchor check : {len(meals_with_anchor)- len(valid_anchor_meals)}")
