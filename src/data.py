@@ -4,7 +4,9 @@ from collections import Counter
 
 WINDOW_SIZE = 705 * 60  # 11h45 in seconds
 MAX_GAP_SIZE = 20 * 60  # 20 minutes in seconds
-NB_SAMPLES = 48
+NB_SAMPLES = 48  # history grid points: 12 h at 15 min steps (incl. the anchor)
+N_HORIZONS = 8  # target horizons: +15 ... +120 min
+STEP_S = 900  # 15 min grid step in seconds
 
 FOOD_COLUMNS = [
     'participant_id', 'food_record_id', 'meal_time_s',
@@ -38,7 +40,7 @@ def extract_history_window(times, values, start_time, end_time):
 def extract_target_window(times, values, meal_time):
     """Return (window, None) on success, or (None, reason) when the check fails."""
     # Target times: 15, 30, ..., 120 min after the meal
-    target_times = np.arange(1, 9) * 900 + meal_time
+    target_times = np.arange(1, N_HORIZONS + 1) * STEP_S + meal_time
 
     # Index of the first real reading at or after each target
     after = np.searchsorted(times, target_times)
@@ -183,12 +185,12 @@ def windows_to_arrays(food_windows, split):
     Returns:
         meal_ids (list): food_record_id for each row, in the same order as X and y.
         X (np.ndarray): history windows, shape (n, NB_SAMPLES).
-        y (np.ndarray): target windows at +15 ... +120 min, shape (n, 8).
+        y (np.ndarray): target windows at +15 ... +120 min, shape (n, N_HORIZONS).
     """
     meal_ids = [k for k, v in food_windows.items() if v['split'] == split]
 
     if not meal_ids:
-        return meal_ids, np.empty((0, NB_SAMPLES)), np.empty((0, 8))
+        return meal_ids, np.empty((0, NB_SAMPLES)), np.empty((0, N_HORIZONS))
 
     X = np.stack([food_windows[k]['history_window'] for k in meal_ids])
     y = np.stack([food_windows[k]['target_window'] for k in meal_ids])
@@ -215,3 +217,4 @@ def normalize(x, mean, std):
 def denormalize(x, mean, std):
     """Convert standardised values back to mmol/L."""
     return x * std + mean
+

@@ -7,6 +7,8 @@ from torch import nn
 
 import time
 
+from src.data import NB_SAMPLES, N_HORIZONS
+
 
 # Every model follows the same interface:
 #   fit(X, y)  -> trains on normalised train arrays, returns self
@@ -16,7 +18,7 @@ import time
 class PersistenceModel:
     """Predicts the anchor glucose (last history value) for every horizon."""
 
-    def __init__(self, n_horizons=8):
+    def __init__(self, n_horizons=N_HORIZONS):
         self.n_horizons = n_horizons
 
     def fit(self, X, y):
@@ -60,7 +62,7 @@ class CGMHistTransformerModel(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.v_proj = nn.Linear(1,d_model)
-        self.pos_table = nn.Embedding(48, d_model)
+        self.pos_table = nn.Embedding(NB_SAMPLES, d_model)
 
         # MHA layer
         self.norm_1 = nn.LayerNorm(d_model)
@@ -74,7 +76,7 @@ class CGMHistTransformerModel(nn.Module):
 
         # Output
         self.readout = nn.Linear(d_model,1)
-        self.mix = nn.Linear(48, 8)
+        self.mix = nn.Linear(NB_SAMPLES, N_HORIZONS)
 
     def forward(self, x):
         # x: (batch, 48) normalised glucose history
