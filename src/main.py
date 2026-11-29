@@ -2,13 +2,20 @@ from src.data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
 )
-from src.models import PersistenceModel, RidgeRegressionModel, GradientBoostingModel
+from src.models import PersistenceModel, RidgeRegressionModel, GradientBoostingModel, CGMHistTransformerModel
 from src.evaluate import rmse_per_horizon
 import time
+import torch
+import numpy as np
 
 DATA_DIR = "transformer_data"
+SEED = 42
 
 def main():
+
+    torch.manual_seed(SEED)
+    np.random.seed(SEED)
+
     train_meals, validation_meals, food_windows = load_data(
         f"{DATA_DIR}/glucose.csv",
         f"{DATA_DIR}/food.csv",
@@ -34,9 +41,10 @@ def main():
     # Each model: fit on normalised train, predict normalised validation,
     # then denormalise once so RMSE is in mmol/L
     models = {
-        'persistence': PersistenceModel(),
-        'ridge': RidgeRegressionModel(),
-        'boost': GradientBoostingModel()
+        #'persistence': PersistenceModel(),
+        #'ridge': RidgeRegressionModel(),
+        #'boost': GradientBoostingModel(),
+        'CGMTransformer': CGMHistTransformerModel(),
     }
 
     for name, model in models.items():

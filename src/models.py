@@ -2,6 +2,10 @@ import numpy as np
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.multioutput import MultiOutputRegressor
+import torch
+from torch import nn
+
+import time
 
 
 # Every model follows the same interface:
@@ -48,3 +52,76 @@ class GradientBoostingModel:
 
     def predict(self, X):
         return self.model.predict(X)
+
+class CGMHistTransformerModel(nn.Module):
+    """Transformer model that only uses the CGM history to predict the future curves"""
+
+    def __init__(self,d_model=32,num_heads=8, dropout=0.1, hidden_layer = 64):
+        super().__init__()
+        self.d_model = d_model
+        self.v_proj = nn.Linear(1,d_model)
+        self.pos_table = nn.Embedding(48, d_model)
+
+        # MHA layer
+        self.norm_1 = nn.LayerNorm(d_model)
+        self.mha = nn.MultiheadAttention(d_model, num_heads, dropout, batch_first=True)
+
+        # MLP layer 
+        self.norm_2 = nn.LayerNorm(d_model)
+        self.linear_1 = nn.Linear(d_model,hidden_layer)
+        self.activation_func = nn.ReLU()
+        self.linear_2 = nn.Linear(hidden_layer,d_model)
+
+        # Output
+        self.readout = nn.Linear(d_model,1)
+        self.mix = nn.Linear(48, 8)
+
+    def forward(self, x):
+        # x: (batch, 48) normalised glucose history
+        x = x.unsqueeze(-1)                                    # (batch, 48, 1)
+        positions = torch.arange(x.shape[1], device=x.device)
+        tokens = self.v_proj(x) + self.pos_table(positions)    # (batch, 48, d)
+
+        # Block 1: layer norm -> MHA -> skip connection
+        h = self.norm_1(tokens)
+        attn_out, _ = self.mha(h, h, h, need_weights=False)
+        tokens = tokens + attn_out
+
+        # Block 2: layer norm -> MLP (per token) -> skip connection
+        h = self.norm_2(tokens)
+        h = self.linear_2(self.activation_func(self.linear_1(h)))
+        tokens = tokens + h
+
+        # Read one number per token, then mix the 48 slots into 8 horizons
+        per_token = self.readout(tokens).squeeze(-1)           # (batch, 48)
+        return self.mix(per_token)                              # (batch, 8)
+
+    def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256):
+        # Loss is MSE as a placeholder, not yet validated (see decision log)
+        X = torch.as_tensor(X, dtype=torch.float32)
+        y = torch.as_tensor(y, dtype=torch.float32)
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+        loss_fn = nn.MSELoss()
+
+        self.train()
+        start_time = time.perf_counter()
+
+        print(f"Start training")
+        for e in range(epochs):
+            order = torch.randperm(len(X))
+            for start in range(0, len(X), batch_size):
+                idx = order[start:start + batch_size]
+                optimizer.zero_grad()
+                loss = loss_fn(self(X[idx]), y[idx])
+                loss.backward()
+                optimizer.step()
+
+            print(f"finished epoch {e} at {(time.perf_counter() - start_time) * 1000:.3f} ms")
+            
+        return self
+
+    def predict(self, X):
+        self.eval()
+        with torch.no_grad():
+            pred = self(torch.as_tensor(X, dtype=torch.float32))
+        return pred.numpy()
