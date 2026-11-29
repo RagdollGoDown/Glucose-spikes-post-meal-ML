@@ -76,7 +76,7 @@ class CGMHistTransformerModel(nn.Module):
 
         # Output
         self.readout = nn.Linear(d_model,1)
-        self.mix = nn.Linear(NB_SAMPLES, N_HORIZONS)
+        self.horizon_head = nn.Linear(NB_SAMPLES, N_HORIZONS)
 
     def forward(self, x):
         # x: (batch, 48) normalised glucose history
@@ -94,9 +94,9 @@ class CGMHistTransformerModel(nn.Module):
         h = self.linear_2(self.activation_func(self.linear_1(h)))
         tokens = tokens + h
 
-        # Read one number per token, then mix the 48 slots into 8 horizons
+        # Read one number per token, then map the 48 slots to 8 horizons
         per_token = self.readout(tokens).squeeze(-1)           # (batch, 48)
-        return self.mix(per_token)                              # (batch, 8)
+        return self.horizon_head(per_token)                     # (batch, 8)
 
     def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
