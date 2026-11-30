@@ -1,9 +1,14 @@
-from src.data import (
+from data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
+    meals_to_tokens, extract_token_stats, normalize_tokens,
+    meal_participants, positive_iauc,
 )
-from src.models import PersistenceModel, RidgeRegressionModel, GradientBoostingModel, CGMHistTransformerModel
-from src.evaluate import rmse_per_horizon
+from models import (
+    PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
+    CGMHistTransformerModel, MealTransformerModel,
+)
+from evaluate import report_curve, report_iauc, compare_curves
 import time
 import torch
 import numpy as np
@@ -11,60 +16,249 @@ import numpy as np
 DATA_DIR = "transformer_data"
 SEED = 42
 
-def main():
 
+def set_seed():
+    """Reseed before each model, so its result does not depend on which other models ran first."""
     torch.manual_seed(SEED)
     np.random.seed(SEED)
 
+
+# ====================================================================== data preparation
+
+def prepare_data():
+    """
+    Load the data and build every input/target used by the models.
+    All normalisation statistics come from the training split only.
+    """
     train_meals, validation_meals, food_windows = load_data(
         f"{DATA_DIR}/glucose.csv",
         f"{DATA_DIR}/food.csv",
         f"{DATA_DIR}/metadata.csv",
     )
-
     print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
     print(f"food windows: {len(food_windows)}")
 
+    # CGM history and absolute targets (mmol/L)
     train_meal_ids, train_X, train_y = windows_to_arrays(food_windows, 'train')
     print(f"train: {len(train_meal_ids)} meals, history {train_X.shape}, target {train_y.shape}")
     validation_meal_ids, validation_X, validation_y = windows_to_arrays(food_windows, 'validation')
     print(f"validation: {len(validation_meal_ids)} meals, history {validation_X.shape}, target {validation_y.shape}")
+    validation_pids = meal_participants(food_windows, validation_meal_ids)
+
+    # Meal tokens for the same meals, in the same order.
+    # Prior meals come from the dicts of ALL meals of that split, valid anchor or not.
+    train_tok, train_mask, _ = meals_to_tokens(food_windows, train_meal_ids, train_meals)
+    validation_tok, validation_mask, validation_meal_in_target = meals_to_tokens(
+        food_windows, validation_meal_ids, validation_meals)
+    print(f"meal tokens: train {train_tok.shape}, validation {validation_tok.shape}")
+    print(f"validation meals followed by another meal within 2 h: {validation_meal_in_target.mean():.1%}")
+
+    # Pre-meal baseline = last history value (anchor reading, past-only, slide 2 notes)
+    train_baseline, validation_baseline = train_X[:, -1], validation_X[:, -1]
+
+    # Food models predict the glucose CHANGE from the baseline; the baseline is added back
+    # before evaluation, so every model is scored on absolute glucose (slide 2 notes)
+    train_dy = train_y - train_baseline[:, None]
+
+    # Secondary target: positive iAUC over 0-120 min, mmol*h/L (slides 2-3)
+    train_iauc = positive_iauc(train_y, train_baseline)
+    validation_iauc = positive_iauc(validation_y, validation_baseline)
+    print(f"observed positive iAUC (mmol*h/L): train mean {train_iauc.mean():.3f}, "
+          f"validation mean {validation_iauc.mean():.3f}")
 
     # We normalize by the training data as doing it by validation data is a leakage
     train_mean, train_std = extract_normalisation_stats(train_X, train_y)
     print(f"normalisation stats (train, mmol/L): mean {train_mean:.4f}, std {train_std:.4f}")
 
-    train_X, train_y = normalize(train_X, train_mean, train_std), normalize(train_y, train_mean, train_std)
-    validation_X, validation_y = normalize(validation_X, train_mean, train_std), normalize(validation_y, train_mean, train_std)
+    # Change targets get their own stats, per horizon: the spread grows with the horizon
+    dy_mean, dy_std = train_dy.mean(axis=0), train_dy.std(axis=0)
+    iauc_mean, iauc_std = train_iauc.mean(), train_iauc.std()
 
-    # Each model: fit on normalised train, predict normalised validation,
-    # then denormalise once so RMSE is in mmol/L
-    models = {
-        #'persistence': PersistenceModel(),
-        #'ridge': RidgeRegressionModel(),
-        #'boost': GradientBoostingModel(),
-        'CGMTransformer': CGMHistTransformerModel(),
+    tok_mean, tok_std = extract_token_stats(train_tok, train_mask)
+    train_tokn = normalize_tokens(train_tok, train_mask, tok_mean, tok_std)
+    validation_tokn = normalize_tokens(validation_tok, validation_mask, tok_mean, tok_std)
+
+    return {
+        # CGM inputs + absolute targets
+        'train_X': normalize(train_X, train_mean, train_std),
+        'validation_X': normalize(validation_X, train_mean, train_std),
+        'train_y': normalize(train_y, train_mean, train_std),
+        'y_mean': train_mean, 'y_std': train_std,
+
+        # Meal inputs + change targets
+        'train_tok': train_tokn, 'train_mask': train_mask,
+        'validation_tok': validation_tokn, 'validation_mask': validation_mask,
+        'train_dy': normalize(train_dy, dy_mean, dy_std),
+        'dy_mean': dy_mean, 'dy_std': dy_std,
+
+        # Direct iAUC target, as a column so every model gets a 2-D target
+        'train_iauc': normalize(train_iauc, iauc_mean, iauc_std)[:, None],
+        'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
+
+        # Validation ground truth and evaluation info (mmol/L, mmol*h/L)
+        'validation_y': validation_y,
+        'validation_baseline': validation_baseline,
+        'validation_iauc': validation_iauc,
+        'validation_pids': validation_pids,
+        'validation_meal_in_target': validation_meal_in_target,
     }
 
-    for name, model in models.items():
 
-        print(f"--------------------------------------------------------------------{name}")
+# ====================================================================== shared fit/predict step
 
-        training_start = time.perf_counter()
-        model.fit(train_X, train_y)
+def fit_predict(name, model, train_inputs, train_target, validation_inputs):
+    """Fit on normalised train data and return normalised validation predictions."""
+    print(f"--------------------------------------------------------------------{name}")
+    set_seed()
 
-        prediction_start = time.perf_counter()
-        pred_normalized = model.predict(validation_X)
+    training_start = time.perf_counter()
+    model.fit(*train_inputs, train_target)
 
-        prediction_end = time.perf_counter()
-        print(f"{name} train time: {(prediction_start - training_start) * 1000:.3f} ms, "
-              f"prediction time: {(prediction_end - prediction_start) * 1000:.3f} ms")
+    prediction_start = time.perf_counter()
+    pred_normalized = model.predict(*validation_inputs)
 
-        pred = denormalize(pred_normalized, train_mean, train_std)
-        true = denormalize(validation_y, train_mean, train_std)
-        rmse = rmse_per_horizon(pred, true)
-        print(f"{name} validation RMSE per 15 min horizon (mmol/L): " + ", ".join(f"{x:.3f}" for x in rmse))
-        print(f"{name} validation RMSE mean: {rmse.mean():.3f}")
+    prediction_end = time.perf_counter()
+    print(f"{name} train time: {(prediction_start - training_start) * 1000:.3f} ms, "
+          f"prediction time: {(prediction_end - prediction_start) * 1000:.3f} ms")
+    return pred_normalized
+
+
+def evaluate_curve(name, pred, d):
+    """Curve metrics, then positive iAUC computed from the predicted curve with the same rules as observed."""
+    report_curve(name, pred, d['validation_y'], d['validation_pids'], d['validation_meal_in_target'])
+    pred_iauc = positive_iauc(pred, d['validation_baseline'])
+    report_iauc(f"{name} (curve-derived)", pred_iauc, d['validation_iauc'], d['validation_pids'])
+    return pred
+
+
+def _flat_tokens(tok):
+    """(n, MAX_MEALS, F) -> (n, MAX_MEALS * F) for the non-sequence food baselines."""
+    return tok.reshape(len(tok), -1)
+
+
+def _run_cgm(name, model, d):
+    """CGM-only curve models: 48-step history -> absolute glucose."""
+    pred = fit_predict(name, model, (d['train_X'],), d['train_y'], (d['validation_X'],))
+    return evaluate_curve(name, denormalize(pred, d['y_mean'], d['y_std']), d)
+
+
+def _run_food(name, model, d, train_inputs, validation_inputs):
+    """Food-only curve models: predict the change, add the baseline back -> absolute glucose."""
+    pred = fit_predict(name, model, train_inputs, d['train_dy'], validation_inputs)
+    pred = d['validation_baseline'][:, None] + denormalize(pred, d['dy_mean'], d['dy_std'])
+    return evaluate_curve(name, pred, d)
+
+
+def _run_food_flat(name, model, d):
+    return _run_food(name, model, d, (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
+
+
+def _run_iauc(name, model, d, train_inputs, validation_inputs):
+    """Direct iAUC models: predict positive iAUC as one number (slide 2)."""
+    pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
+    pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
+    pred = np.clip(pred, 0, None)   # positive iAUC cannot be negative
+    report_iauc(f"{name} (direct)", pred, d['validation_iauc'], d['validation_pids'])
+    return pred
+
+
+# ====================================================================== curve models: CGM only
+
+def run_persistence(d):
+    return _run_cgm('persistence', PersistenceModel(), d)
+
+
+def run_cgm_ridge(d):
+    return _run_cgm('cgm_ridge', RidgeRegressionModel(), d)
+
+
+def run_cgm_boost(d):
+    return _run_cgm('cgm_boost', GradientBoostingModel(), d)
+
+
+def run_cgm_transformer(d):
+    set_seed()   # the Transformer initialises its weights when it is built
+    return _run_cgm('cgm_transformer', CGMHistTransformerModel(), d)
+
+
+# ====================================================================== curve models: food only
+
+def run_food_mean(d):
+    """Average change after any meal: what food models must beat to show the nutrients help."""
+    return _run_food_flat('food_mean', MeanModel(), d)
+
+
+def run_food_ridge(d):
+    return _run_food_flat('food_ridge', RidgeRegressionModel(), d)
+
+
+def run_food_boost(d):
+    return _run_food_flat('food_boost', GradientBoostingModel(), d)
+
+
+def run_food_transformer(d):
+    set_seed()   # the Transformer initialises its weights when it is built
+    model = MealTransformerModel(n_features=d['train_tok'].shape[-1])
+    return _run_food(model=model, name='food_transformer', d=d,
+                     train_inputs=(d['train_tok'], d['train_mask']),
+                     validation_inputs=(d['validation_tok'], d['validation_mask']))
+
+
+# ====================================================================== direct iAUC models
+
+def run_iauc_mean(d):
+    return _run_iauc('iauc_mean', MeanModel(), d, (d['train_X'],), (d['validation_X'],))
+
+
+def run_cgm_iauc_ridge(d):
+    return _run_iauc('cgm_iauc_ridge', RidgeRegressionModel(), d, (d['train_X'],), (d['validation_X'],))
+
+
+def run_cgm_iauc_boost(d):
+    return _run_iauc('cgm_iauc_boost', GradientBoostingModel(), d, (d['train_X'],), (d['validation_X'],))
+
+
+def run_food_iauc_ridge(d):
+    return _run_iauc('food_iauc_ridge', RidgeRegressionModel(), d,
+                     (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
+
+
+def run_food_iauc_boost(d):
+    return _run_iauc('food_iauc_boost', GradientBoostingModel(), d,
+                     (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
+
+
+# ====================================================================== main
+
+def main():
+    d = prepare_data()
+
+    # Comment out the models you don't want to run
+    curves = {
+        'persistence': run_persistence(d),
+        'cgm_ridge': run_cgm_ridge(d),
+        'cgm_boost': run_cgm_boost(d),
+        'cgm_transformer': run_cgm_transformer(d),
+
+        'food_mean': run_food_mean(d),
+        'food_ridge': run_food_ridge(d),
+        'food_boost': run_food_boost(d),
+        'food_transformer': run_food_transformer(d),
+    }
+
+    run_iauc_mean(d)
+    run_cgm_iauc_ridge(d)
+    run_cgm_iauc_boost(d)
+    run_food_iauc_ridge(d)
+    run_food_iauc_boost(d)
+
+    # Paired comparisons on the same meals (CI containing 0 = no clear difference)
+    print("--------------------------------------------------------------------paired comparisons")
+    pairs = [('cgm_transformer', 'cgm_boost'), ('food_transformer', 'food_boost'),
+             ('food_boost', 'food_mean'), ('cgm_transformer', 'food_transformer')]
+    for a, b in pairs:
+        if a in curves and b in curves:
+            compare_curves(a, curves[a], b, curves[b], d['validation_y'], d['validation_pids'])
 
 
 if __name__ == "__main__":

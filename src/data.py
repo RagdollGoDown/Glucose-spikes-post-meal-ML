@@ -7,12 +7,47 @@ MAX_GAP_SIZE = 20 * 60  # 20 minutes in seconds
 NB_SAMPLES = 48  # history grid points: 12 h at 15 min steps (incl. the anchor)
 N_HORIZONS = 8  # target horizons: +15 ... +120 min
 STEP_S = 900  # 15 min grid step in seconds
+MEAL_GAP_S = 15 * 60  # food rows closer than this are one meal
+MAX_MEALS = 8  # meal tokens: current meal + up to 7 prior meals
+MEAL_HISTORY_S = 12 * 3600  # prior meals within the last 12 h
 
-FOOD_COLUMNS = [
-    'participant_id', 'food_record_id', 'meal_time_s',
+NUTRIENT_COLUMNS = [
     'energy_kcal_eaten', 'carb_eaten', 'fat_eaten', 'protein_eaten',
     'fiber_eaten', 'sugar_eaten', 'alcohol_eaten',
 ]
+CLOCK_COLUMN = 'local_minute_of_day'  # local clock time of the meal (slide 1: clock time is an input)
+DISAGREEMENT_COLUMN = 'local_time_disagreement_minutes'  # canonical vs reported eating time
+FOOD_COLUMNS = ['participant_id', 'food_record_id', 'meal_time_s', CLOCK_COLUMN] + NUTRIENT_COLUMNS
+
+# Meal token layout: [nutrients..., sin(clock), cos(clock), hours before current meal, is-current flag]
+N_TOKEN_FEATURES = len(NUTRIENT_COLUMNS) + 4
+
+
+def audit_meal_time_disagreement(food):
+    """Print how often the canonical and the separately reported eating times disagree (slide 4: 478 cases)."""
+    if DISAGREEMENT_COLUMN not in food.columns:
+        print(f"Meal-time audit: column '{DISAGREEMENT_COLUMN}' not found, check data_dictionary.json")
+        return
+    d = pd.to_numeric(food[DISAGREEMENT_COLUMN], errors='coerce').abs()
+    print(f"Meal-time audit: {d.isna().sum()} missing, {(d > 0).sum()} rows disagree, "
+          f"{(d > 15).sum()} by > 15 min, {(d > 60).sum()} by > 60 min, max {d.max():.0f} min")
+
+
+def group_meals(food):
+    """Merge food rows of one participant less than MEAL_GAP_S apart into one meal."""
+    food = food.copy()
+    for c in NUTRIENT_COLUMNS + [CLOCK_COLUMN]:
+        food[c] = pd.to_numeric(food[c], errors='coerce')   # cells are strings; audit the NaNs
+    food = food.sort_values(['participant_id', 'meal_time_s'])
+    new_meal = food.groupby('participant_id')['meal_time_s'].diff().fillna(np.inf) > MEAL_GAP_S
+    food['meal_id'] = new_meal.cumsum()
+    return food.groupby('meal_id', as_index=False).agg(
+        participant_id=('participant_id', 'first'),
+        split=('split', 'first'),
+        meal_time_s=('meal_time_s', 'first'),
+        **{CLOCK_COLUMN: (CLOCK_COLUMN, 'first')},           # clock time of the first item
+        **{c: (c, 'sum') for c in NUTRIENT_COLUMNS},
+    )
 
 
 def extract_history_window(times, values, start_time, end_time):
@@ -67,11 +102,11 @@ def get_food_windows(glucose, meals):
         glucose (pd.DataFrame): glucose readings with participant_id, time_s
             and glucose_mmol_L, sorted by time_s.
         meals (pd.DataFrame): merged meal table with anchor_time_s (anchor time),
-            meal_time_s, food_record_id and split, already filtered to
+            meal_time_s, meal_id and split, already filtered to
             valid anchors.
 
     Returns:
-        food_windows (dict): food_record_id -> {'split', 'history_window', 'target_window'}
+        food_windows (dict): meal_id -> {'split', 'participant_id', 'meal_time_s', 'history_window', 'target_window'}
     """
     food_windows = {}
     failures = Counter()
@@ -94,8 +129,10 @@ def get_food_windows(glucose, meals):
                 failures[reason] += 1
                 continue
 
-            food_windows[meal['food_record_id']] = {
+            food_windows[meal['meal_id']] = {
                 'split': meal['split'],
+                'participant_id': pid,
+                'meal_time_s': meal['meal_time_s'],
                 'history_window': history,
                 'target_window': target,
             }
@@ -120,7 +157,7 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path):
         train_meals (dict): participant_id -> DataFrame of that participant's
             training meals, valid anchor or not, in time order (for prior-meal features).
         validation_meals (dict): same for validation participants.
-        food_windows (dict): food_record_id -> {'split', 'history_window', 'target_window'},
+        food_windows (dict): meal_id -> {'split', 'participant_id', 'meal_time_s', 'history_window', 'target_window'},
             for valid-anchor meals with both windows.
     """
     # CODE FROM THE DATASET README
@@ -143,10 +180,16 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path):
     glucose = glucose[['participant_id', 'time_s', 'glucose_mmol_L']].sort_values('time_s')
 
     # Food: keep dev participants and attach their split, so no dev meal loses it
-    food = food.loc[food['participant_id'].isin(dev['participant_id']), FOOD_COLUMNS]
+    food = food.loc[food['participant_id'].isin(dev['participant_id'])]
+    audit_meal_time_disagreement(food)
+    food = food[FOOD_COLUMNS]
     food = food.merge(dev, on='participant_id', how='inner')
     food['meal_time_s'] = pd.to_numeric(food['meal_time_s'])
-    food = food.sort_values('meal_time_s')
+
+    n_rows = len(food)
+    food = group_meals(food)
+    print(f"Grouped {n_rows} food rows into {len(food)} meals")
+    food = food.sort_values('meal_time_s')  # required by merge_asof
 
     # Latest glucose reading at or before each meal, per participant
     meals_with_anchor = pd.merge_asof(
@@ -182,7 +225,7 @@ def windows_to_arrays(food_windows, split):
     Stack the windows of one split into arrays (values in mmol/L, not standardised yet).
 
     Returns:
-        meal_ids (list): food_record_id for each row, in the same order as X and y.
+        meal_ids (list): meal_id for each row, in the same order as X and y.
         X (np.ndarray): history windows, shape (n, NB_SAMPLES).
         y (np.ndarray): target windows at +15 ... +120 min, shape (n, N_HORIZONS).
     """
@@ -219,3 +262,85 @@ def denormalize(x, mean, std):
     """Convert standardised values back to mmol/L."""
     return x * std + mean
 
+
+
+def meals_to_tokens(food_windows, meal_ids, meals_by_pid):
+    """
+    Returns tokens (n, MAX_MEALS, F), pad mask (n, MAX_MEALS) [True = padding],
+    and a flag for meals followed by another meal within the target window.
+    Token 0 is the current meal; only earlier meals are used.
+    Token layout: [nutrients..., sin(clock), cos(clock), hours before current meal, is-current flag]
+    """
+    tokens = np.zeros((len(meal_ids), MAX_MEALS, N_TOKEN_FEATURES), dtype=np.float32)
+    mask = np.ones((len(meal_ids), MAX_MEALS), dtype=bool)
+    meal_in_target = np.zeros(len(meal_ids), dtype=bool)
+
+    for r, mid in enumerate(meal_ids):
+        w = food_windows[mid]
+        pm = meals_by_pid[w['participant_id']]
+        t0 = w['meal_time_s']
+        times = pm['meal_time_s'].to_numpy()
+        nutr = pm[NUTRIENT_COLUMNS].to_numpy(dtype=float)
+        clock = 2 * np.pi * pm[CLOCK_COLUMN].to_numpy(dtype=float) / (24 * 60)
+
+        k = np.flatnonzero(pm['meal_id'].to_numpy() == mid)[0]
+        prior = [j for j in range(k - 1, -1, -1) if t0 - times[j] <= MEAL_HISTORY_S]
+        for slot, j in enumerate([k] + prior[:MAX_MEALS - 1]):
+            tokens[r, slot, :-4] = np.log1p(np.clip(np.nan_to_num(nutr[j]), 0, None))
+            # Clock time on a circle so 23:59 and 00:00 are close; missing clock -> (0, 0)
+            tokens[r, slot, -4] = np.nan_to_num(np.sin(clock[j]))
+            tokens[r, slot, -3] = np.nan_to_num(np.cos(clock[j]))
+            tokens[r, slot, -2] = (t0 - times[j]) / 3600.0
+            tokens[r, slot, -1] = float(slot == 0)
+            mask[r, slot] = False
+
+        meal_in_target[r] = k + 1 < len(times) and times[k + 1] - t0 <= N_HORIZONS * STEP_S
+    return tokens, mask, meal_in_target
+
+
+def extract_token_stats(tokens, mask):
+    """Mean/std per token feature over real (non-padded) tokens; the current-meal flag is left as 0/1."""
+    real = tokens[~mask]
+    mean, std = real.mean(0), real.std(0) + 1e-6
+    mean[-1], std[-1] = 0.0, 1.0
+    return mean, std
+
+
+def normalize_tokens(tokens, mask, mean, std):
+    """Standardise token features and zero the padded slots."""
+    out = (tokens - mean) / std
+    out[mask] = 0.0
+    return out.astype(np.float32)
+
+
+def meal_participants(food_windows, meal_ids):
+    """Participant id of each meal, aligned with meal_ids (for participant-level evaluation)."""
+    return np.array([food_windows[m]['participant_id'] for m in meal_ids])
+
+
+def positive_iauc(curve, baseline):
+    """
+    Positive incremental area under the curve over 0-120 min, in mmol*h/L (slides 2-3).
+
+    The curve starts with the baseline point at t = 0, then the 8 values at +15 ... +120 min.
+    Only area above the baseline counts. Where a linear segment crosses the baseline, the exact
+    crossing point is used, so only the positive part of that segment is integrated.
+
+    Args:
+        curve (np.ndarray): (n, N_HORIZONS) absolute glucose at +15 ... +120 min.
+        baseline (np.ndarray): (n,) or (n, 1) pre-meal baseline glucose (past-only).
+    """
+    baseline = np.asarray(baseline, dtype=float).reshape(-1, 1)
+    inc = np.concatenate([np.zeros_like(baseline), np.asarray(curve, dtype=float) - baseline], axis=1)
+    a, b = inc[:, :-1], inc[:, 1:]        # increments at the start and end of each segment
+    h = STEP_S / 3600.0                   # segment width in hours
+
+    both_pos = (a >= 0) & (b >= 0)
+    up = (a < 0) & (b > 0)                # crosses upwards: positive triangle at the end
+    down = (a > 0) & (b < 0)              # crosses downwards: positive triangle at the start
+
+    area = np.zeros_like(a)
+    area[both_pos] = (a[both_pos] + b[both_pos]) / 2 * h
+    area[up] = b[up] ** 2 / (b[up] - a[up]) * h / 2
+    area[down] = a[down] ** 2 / (a[down] - b[down]) * h / 2
+    return area.sum(axis=1)
