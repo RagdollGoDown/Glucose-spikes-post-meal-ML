@@ -10,6 +10,11 @@ import time
 from data import NB_SAMPLES, N_HORIZONS
 
 
+def get_torch_device():
+    """Use CUDA for PyTorch models when available, otherwise keep training on CPU."""
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 # Every model follows the same interface:
 #   fit(X, y)  -> trains on normalised train arrays, returns self
 #   predict(X) -> normalised predictions, shape (n, n_horizons)
@@ -112,8 +117,10 @@ class CGMHistTransformerModel(nn.Module):
 
     def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
-        X = torch.as_tensor(X, dtype=torch.float32)
-        y = torch.as_tensor(y, dtype=torch.float32)
+        device = get_torch_device()
+        self.to(device)
+        X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        y = torch.as_tensor(y, dtype=torch.float32, device=device)
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
@@ -122,7 +129,7 @@ class CGMHistTransformerModel(nn.Module):
 
         print(f"Start training")
         for e in range(epochs):
-            order = torch.randperm(len(X))
+            order = torch.randperm(len(X), device=device)
             for start in range(0, len(X), batch_size):
                 idx = order[start:start + batch_size]
                 optimizer.zero_grad()
@@ -136,9 +143,10 @@ class CGMHistTransformerModel(nn.Module):
 
     def predict(self, X):
         self.eval()
+        device = next(self.parameters()).device
         with torch.no_grad():
-            pred = self(torch.as_tensor(X, dtype=torch.float32))
-        return pred.numpy()
+            pred = self(torch.as_tensor(X, dtype=torch.float32, device=device))
+        return pred.cpu().numpy()
 
 class MealTransformerModel(nn.Module):
     """Transformer model that only uses the meal history to predict the future curves"""
@@ -181,9 +189,11 @@ class MealTransformerModel(nn.Module):
 
     def fit(self, X, M, y, lr=1e-3, epochs=20, batch_size=256):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
-        X = torch.as_tensor(X, dtype=torch.float32)
-        M = torch.as_tensor(M, dtype=torch.bool)
-        y = torch.as_tensor(y, dtype=torch.float32)
+        device = get_torch_device()
+        self.to(device)
+        X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        M = torch.as_tensor(M, dtype=torch.bool, device=device)
+        y = torch.as_tensor(y, dtype=torch.float32, device=device)
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
@@ -192,24 +202,142 @@ class MealTransformerModel(nn.Module):
 
         print(f"Start training")
         for e in range(epochs):
-            order = torch.randperm(len(X))
-            total = 0.0
+            order = torch.randperm(len(X), device=device)
+            total = torch.zeros((), device=device)
             for start in range(0, len(X), batch_size):
                 idx = order[start:start + batch_size]
                 optimizer.zero_grad()
                 loss = loss_fn(self(X[idx], M[idx]), y[idx])
                 loss.backward()
                 optimizer.step()
-                total += loss.item() * len(idx)
+                total += loss.detach() * len(idx)
 
-            print(f"epoch {e}: train MSE {total / len(X):.4f} "
+            print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
                   f"({time.perf_counter() - start_time:.1f} s)")
             
         return self
 
     def predict(self, X, M):
         self.eval()
+        device = next(self.parameters()).device
         with torch.no_grad():
-            pred = self(torch.as_tensor(X, dtype=torch.float32),
-                        torch.as_tensor(M, dtype=torch.bool))
+            pred = self(torch.as_tensor(X, dtype=torch.float32, device=device),
+                        torch.as_tensor(M, dtype=torch.bool, device=device))
         return pred.cpu().numpy()
+
+class CombinedTransformerModel(nn.Module):
+    """CGM history + meal tokens in ONE sequence: [meal tokens (<= 8), CGM tokens (48)].
+    The prediction is read from token 0 (the current meal), which can attend to the whole CGM history."""
+
+    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
+                 hidden_layer=64, n_layers=2):
+        super().__init__()
+        # CGM tokens: one glucose value + a learned position in the 48-step grid
+        self.cgm_proj = nn.Linear(1, d_model)
+        self.cgm_pos = nn.Embedding(NB_SAMPLES, d_model)
+
+        # Meal tokens: nutrients + timing + current-meal flag
+        self.meal_proj = nn.Linear(n_features, d_model)
+
+        # Anchor -> meal gap, added to every meal token
+        self.gap_proj = nn.Linear(1, d_model)
+
+        # Modality embedding: 0 = meal token, 1 = CGM token
+        self.modality = nn.Embedding(2, d_model)
+
+        self.blocks = nn.ModuleList(
+            [_Block(d_model, num_heads, dropout, hidden_layer) for _ in range(n_layers)])
+        self.norm_out = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, N_HORIZONS)
+
+    def forward(self, glucose, tokens, pad_mask, gap):
+        # glucose: (b, 48) normalised history
+        # tokens:  (b, MAX_MEALS, F) normalised meal tokens
+        # pad_mask: (b, MAX_MEALS), True = padding
+        # gap: (b,) anchor -> meal gap in [0, 1]
+        b = glucose.shape[0]
+        device = glucose.device
+
+        positions = torch.arange(NB_SAMPLES, device=device)
+        cgm_modality = self.modality(torch.ones(1, dtype=torch.long, device=device))
+        meal_modality = self.modality(torch.zeros(1, dtype=torch.long, device=device))
+
+        cgm_tokens = self.cgm_proj(glucose.unsqueeze(-1)) + self.cgm_pos(positions) + cgm_modality
+        meal_tokens = self.meal_proj(tokens) + self.gap_proj(gap.view(b, 1, 1)) + meal_modality
+
+        # Meal tokens first
+        x = torch.cat([meal_tokens, cgm_tokens], dim=1)
+
+        # CGM tokens are never padding
+        cgm_mask = torch.zeros(b, NB_SAMPLES, dtype=torch.bool, device=device)
+        mask = torch.cat([pad_mask, cgm_mask], dim=1)
+
+        for block in self.blocks:
+            x = block(x, key_padding_mask=mask)
+
+        # Read out from token 0 (the current meal), which is never masked
+        return self.head(self.norm_out(x[:, 0]))                           # (b, 8)
+
+    def fit(self, X, T, M, G, y, lr=1e-3, epochs=20, batch_size=256):
+        # X: CGM history, T: meal tokens, M: pad mask, G: anchor gap, y: normalised target
+        # Loss is MSE as a placeholder, same as the other Transformers
+        device = get_torch_device()
+        self.to(device)
+        X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        T = torch.as_tensor(T, dtype=torch.float32, device=device)
+        M = torch.as_tensor(M, dtype=torch.bool, device=device)
+        G = torch.as_tensor(G, dtype=torch.float32, device=device)
+        y = torch.as_tensor(y, dtype=torch.float32, device=device)
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+        loss_fn = nn.MSELoss()
+
+        self.train()
+        start_time = time.perf_counter()
+
+        print("Start training")
+        for e in range(epochs):
+            order = torch.randperm(len(X), device=device)
+            total = torch.zeros((), device=device)
+            for start in range(0, len(X), batch_size):
+                idx = order[start:start + batch_size]
+                optimizer.zero_grad()
+                loss = loss_fn(self(X[idx], T[idx], M[idx], G[idx]), y[idx])
+                loss.backward()
+                optimizer.step()
+                total += loss.detach() * len(idx)
+
+            print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
+                  f"({time.perf_counter() - start_time:.1f} s)")
+
+        return self
+
+    def predict(self, X, T, M, G):
+        self.eval()
+        device = next(self.parameters()).device
+        with torch.no_grad():
+            pred = self(torch.as_tensor(X, dtype=torch.float32, device=device),
+                        torch.as_tensor(T, dtype=torch.float32, device=device),
+                        torch.as_tensor(M, dtype=torch.bool, device=device),
+                        torch.as_tensor(G, dtype=torch.float32, device=device))
+        return pred.cpu().numpy()
+
+
+
+class _Block(nn.Module):
+    """Pre-norm Transformer block: LayerNorm -> MHA -> skip, then LayerNorm -> MLP -> skip.
+    the layers are a loop"""
+    def __init__(self, d_model, num_heads, dropout, hidden_layer):
+        super().__init__()
+        self.norm_1 = nn.LayerNorm(d_model)
+        self.mha = nn.MultiheadAttention(d_model, num_heads, dropout, batch_first=True)
+        self.norm_2 = nn.LayerNorm(d_model)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, hidden_layer),
+            nn.ReLU(),
+            nn.Linear(hidden_layer, d_model),
+        )
+
+    def forward(self, x, key_padding_mask=None):
+        h = self.norm_1(x)
+        x = x + self.mha(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)[0]
+        return x + self.mlp(self.norm_2(x))

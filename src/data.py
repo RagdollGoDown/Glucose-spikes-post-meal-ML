@@ -135,6 +135,7 @@ def get_food_windows(glucose, meals):
                 'meal_time_s': meal['meal_time_s'],
                 'history_window': history,
                 'target_window': target,
+                'anchor_gap_s': meal['meal_time_s'] - anchor_time
             }
 
     for reason, count in sorted(failures.items()):
@@ -344,3 +345,11 @@ def positive_iauc(curve, baseline):
     area[up] = b[up] ** 2 / (b[up] - a[up]) * h / 2
     area[down] = a[down] ** 2 / (a[down] - b[down]) * h / 2
     return area.sum(axis=1)
+
+
+#--------------------- Combined Meal CGM helper ---------------------
+def anchor_gaps(food_windows, meal_ids):
+    """Gap between the meal and its anchor reading, scaled to [0, 1] by MAX_GAP_SIZE.
+    Aligned with meal_ids. Both times are in the past, so there is no leakage."""
+    gaps = [food_windows[m]['anchor_gap_s'] for m in meal_ids]
+    return np.array(gaps, dtype=np.float32) / MAX_GAP_SIZE

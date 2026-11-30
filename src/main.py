@@ -2,11 +2,12 @@ from data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
     meals_to_tokens, extract_token_stats, normalize_tokens,
-    meal_participants, positive_iauc,
+    meal_participants, positive_iauc, anchor_gaps
 )
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
-    CGMHistTransformerModel, MealTransformerModel,
+    CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
+    get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
 import time
@@ -70,6 +71,10 @@ def prepare_data():
     train_mean, train_std = extract_normalisation_stats(train_X, train_y)
     print(f"normalisation stats (train, mmol/L): mean {train_mean:.4f}, std {train_std:.4f}")
 
+    # Anchor -> meal gap, already in [0, 1], so no normalisation statistics are needed
+    train_gap = anchor_gaps(food_windows, train_meal_ids)
+    validation_gap = anchor_gaps(food_windows, validation_meal_ids)
+
     # Change targets get their own stats, per horizon: the spread grows with the horizon
     dy_mean, dy_std = train_dy.mean(axis=0), train_dy.std(axis=0)
     iauc_mean, iauc_std = train_iauc.mean(), train_iauc.std()
@@ -95,6 +100,8 @@ def prepare_data():
         'train_iauc': normalize(train_iauc, iauc_mean, iauc_std)[:, None],
         'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
 
+        'train_gap': train_gap, 'validation_gap': validation_gap,
+
         # Validation ground truth and evaluation info (mmol/L, mmol*h/L)
         'validation_y': validation_y,
         'validation_baseline': validation_baseline,
@@ -110,6 +117,10 @@ def fit_predict(name, model, train_inputs, train_target, validation_inputs):
     """Fit on normalised train data and return normalised validation predictions."""
     print(f"--------------------------------------------------------------------{name}")
     set_seed()
+    if isinstance(model, torch.nn.Module):
+        device = get_torch_device()
+        device_name = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
+        print(f"{name} training device: {device}{device_name}")
 
     training_start = time.perf_counter()
     model.fit(*train_inputs, train_target)
@@ -134,6 +145,15 @@ def evaluate_curve(name, pred, d):
 def _flat_tokens(tok):
     """(n, MAX_MEALS, F) -> (n, MAX_MEALS * F) for the non-sequence food baselines."""
     return tok.reshape(len(tok), -1)
+
+
+def _flat_combined(X, tok, gap):
+    """CGM history + flattened meal tokens + gap -> one horizontal 2-D matrix for ridge / boosting."""
+    return np.hstack([X, tok.reshape(len(tok), -1), gap[:, None]])
+
+def _combined_inputs(d, split):
+    """Flat combined features for 'train' or 'validation'."""
+    return (_flat_combined(d[f'{split}_X'], d[f'{split}_tok'], d[f'{split}_gap']),)
 
 
 def _run_cgm(name, model, d):
@@ -177,7 +197,7 @@ def run_cgm_boost(d):
 
 
 def run_cgm_transformer(d):
-    set_seed()   # the Transformer initialises its weights when it is built
+    set_seed()
     return _run_cgm('cgm_transformer', CGMHistTransformerModel(), d)
 
 
@@ -197,7 +217,7 @@ def run_food_boost(d):
 
 
 def run_food_transformer(d):
-    set_seed()   # the Transformer initialises its weights when it is built
+    set_seed() 
     model = MealTransformerModel(n_features=d['train_tok'].shape[-1])
     return _run_food(model=model, name='food_transformer', d=d,
                      train_inputs=(d['train_tok'], d['train_mask']),
@@ -227,6 +247,39 @@ def run_food_iauc_boost(d):
     return _run_iauc('food_iauc_boost', GradientBoostingModel(), d,
                      (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
 
+# ======================================================================== combined CGM, Food model
+
+def run_combined_transformer(d):
+    set_seed()
+    model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1])
+    return _run_food(
+        'combined_transformer', model, d,
+        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        validation_inputs=(d['validation_X'], d['validation_tok'],
+                           d['validation_mask'], d['validation_gap']),
+    )
+
+
+def run_combined_ridge(d):
+    return _run_food('combined_ridge', RidgeRegressionModel(), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
+
+def run_combined_boost(d):
+    return _run_food('combined_boost', GradientBoostingModel(), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
+# ==================================================================== Combined IAUC model
+
+def run_combined_iauc_ridge(d):
+    return _run_iauc('combined_iauc_ridge', RidgeRegressionModel(), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
+
+def run_combined_iauc_boost(d):
+    return _run_iauc('combined_iauc_boost', GradientBoostingModel(), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
 
 # ====================================================================== main
 
@@ -235,7 +288,7 @@ def main():
 
     # Comment out the models you don't want to run
     curves = {
-        'persistence': run_persistence(d),
+        """'persistence': run_persistence(d),
         'cgm_ridge': run_cgm_ridge(d),
         'cgm_boost': run_cgm_boost(d),
         'cgm_transformer': run_cgm_transformer(d),
@@ -244,18 +297,26 @@ def main():
         'food_ridge': run_food_ridge(d),
         'food_boost': run_food_boost(d),
         'food_transformer': run_food_transformer(d),
+"""
+        'combined_ridge': run_combined_ridge(d),
+        'combined_boost': run_combined_boost(d),
+        'combined_transformer': run_combined_transformer(d),
     }
 
-    run_iauc_mean(d)
+    """run_iauc_mean(d)
     run_cgm_iauc_ridge(d)
     run_cgm_iauc_boost(d)
     run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)
+    run_food_iauc_boost(d)"""
+    run_combined_iauc_ridge(d)
+    run_combined_iauc_boost(d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")
     pairs = [('cgm_transformer', 'cgm_boost'), ('food_transformer', 'food_boost'),
-             ('food_boost', 'food_mean'), ('cgm_transformer', 'food_transformer')]
+             ('food_boost', 'food_mean'), ('cgm_transformer', 'food_transformer'),
+             ('combined_transformer', 'cgm_transformer'),
+    ('combined_transformer', 'food_transformer'), ('combined_transformer', 'combined_boost'), ('combined_boost', 'cgm_boost')]
     for a, b in pairs:
         if a in curves and b in curves:
             compare_curves(a, curves[a], b, curves[b], d['validation_y'], d['validation_pids'])
