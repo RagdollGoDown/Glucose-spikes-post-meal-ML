@@ -2,8 +2,9 @@ from data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
     meals_to_tokens, extract_token_stats, normalize_tokens,
-    meal_participants, positive_iauc, anchor_gaps
+    meal_participants, positive_iauc, anchor_gaps, stop_mask
 )
+from early_stopping import EarlyStopping
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
@@ -167,11 +168,34 @@ def _run_cgm(name, model, d):
     return evaluate_curve(name, denormalize(pred, d['y_mean'], d['y_std']), d)
 
 
-def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None):
-    """Food-only curve models: predict the change, add the baseline back -> absolute glucose."""
-    pred = fit_predict(name, model, train_inputs, d['train_dy'], validation_inputs, **(fit_kwargs or {}))
+def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None, train_target=None):
+    """Food-only curve models: predict the change, add the baseline back -> absolute glucose.
+    train_target defaults to all of d['train_dy']; pass a subset when train_inputs are a subset."""
+    if train_target is None:
+        train_target = d['train_dy']
+    pred = fit_predict(name, model, train_inputs, train_target, validation_inputs, **(fit_kwargs or {}))
     pred = d['validation_baseline'][:, None] + denormalize(pred, d['dy_mean'], d['dy_std'])
     return evaluate_curve(name, pred, d)
+
+
+def _early_stopping_split(d, train_inputs, train_target, stop_ratio, stop_kwargs=None):
+    """
+    Hold out a share stop_ratio of the train PARTICIPANTS (all their meals) as an early-stopping set.
+
+    train_inputs: tuple of arrays aligned with the train meals; train_target: the model's own
+    (normalised) target, so the stopping loss is in the same space as the training loss.
+    Returns (train_inputs, train_target, extra fit kwargs): the inputs and target without the
+    held-out meals, plus {'val': ..., 'early_stopping': EarlyStopping(**stop_kwargs)} for fit.
+    With stop_ratio=None everything is returned unchanged with no extra fit kwargs.
+    """
+    if stop_ratio is None:
+        return train_inputs, train_target, {}
+    m = stop_mask(d['train_pids'], stop_ratio, seed=SEED)
+    print(f"early-stopping set: {len(np.unique(d['train_pids'][m]))} participants, "
+          f"{m.sum()} of {len(m)} train meals ({m.mean():.1%})")
+    extra = {'val': tuple(a[m] for a in train_inputs) + (train_target[m],),
+             'early_stopping': EarlyStopping(**(stop_kwargs or {}))}
+    return tuple(a[~m] for a in train_inputs), train_target[~m], extra
 
 
 def _run_food_flat(name, model, d):
@@ -254,15 +278,22 @@ def run_food_iauc_boost(d):
 
 # ======================================================================== combined CGM, Food model
 
-def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None):
+def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
     set_seed()
     model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
+    train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
+        d, (d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']), d['train_dy'],
+        stop_ratio, stop_kwargs)
+    fit_kwargs = {**(fit_kwargs or {}), **stop_fit_kwargs}
+
     return _run_food(
         'combined_transformer', model, d,
-        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        train_inputs=train_inputs,
         validation_inputs=(d['validation_X'], d['validation_tok'],
                            d['validation_mask'], d['validation_gap']),
-        fit_kwargs=fit_kwargs
+        fit_kwargs=fit_kwargs,
+        train_target=train_target,
     )
 
 
