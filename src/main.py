@@ -26,15 +26,15 @@ def set_seed():
 
 # ====================================================================== data preparation
 
-def prepare_data():
+def prepare_data(data_dir=DATA_DIR):
     """
     Load the data and build every input/target used by the models.
     All normalisation statistics come from the training split only.
     """
     train_meals, validation_meals, food_windows = load_data(
-        f"{DATA_DIR}/glucose.csv",
-        f"{DATA_DIR}/food.csv",
-        f"{DATA_DIR}/metadata.csv",
+        f"{data_dir}/glucose.csv",
+        f"{data_dir}/food.csv",
+        f"{data_dir}/metadata.csv",
     )
     print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
     print(f"food windows: {len(food_windows)}")
