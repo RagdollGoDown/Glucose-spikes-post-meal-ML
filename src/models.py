@@ -278,9 +278,13 @@ class CombinedTransformerModel(nn.Module):
         # Read out from token 0 (the current meal), which is never masked
         return self.head(self.norm_out(x[:, 0]))                           # (b, 8)
 
-    def fit(self, X, T, M, G, y, lr=1e-3, epochs=20, batch_size=256):
+    def fit(self, X, T, M, G, y, lr=1e-3, epochs=20, batch_size=256, val=None, early_stopping=None):
         # X: CGM history, T: meal tokens, M: pad mask, G: anchor gap, y: normalised target
         # Loss is MSE as a placeholder, same as the other Transformers
+        # Optional early stopping: val = (X, T, M, G, y) arrays, y in the same space as the train y,
+        # early_stopping = a NEW EarlyStopping; the weights of its best epoch are restored at the end
+        if (val is None) != (early_stopping is None):
+            raise ValueError("fit: val and early_stopping must be given together")
         device = get_torch_device()
         self.to(device)
         X = torch.as_tensor(X, dtype=torch.float32, device=device)
@@ -291,11 +295,11 @@ class CombinedTransformerModel(nn.Module):
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
-        self.train()
         start_time = time.perf_counter()
 
         print("Start training")
         for e in range(epochs):
+            self.train()   # every epoch: predict() below switches to eval mode
             order = torch.randperm(len(X), device=device)
             total = torch.zeros((), device=device)
             for start in range(0, len(X), batch_size):
@@ -309,6 +313,14 @@ class CombinedTransformerModel(nn.Module):
             print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
                   f"({time.perf_counter() - start_time:.1f} s)")
 
+            if early_stopping is not None:
+                val_mse = float(((self.predict(*val[:4]) - val[4]) ** 2).mean())
+                print(f"epoch {e}: validation MSE {val_mse:.4f}")
+                if early_stopping.step(e, val_mse, self):
+                    break
+
+        if early_stopping is not None:
+            early_stopping.restore(self)
         return self
 
     def predict(self, X, T, M, G):
