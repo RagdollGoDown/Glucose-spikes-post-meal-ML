@@ -113,7 +113,7 @@ def prepare_data(data_dir=DATA_DIR):
 
 # ====================================================================== shared fit/predict step
 
-def fit_predict(name, model, train_inputs, train_target, validation_inputs):
+def fit_predict(name, model, train_inputs, train_target, validation_inputs, **fit_kwargs):
     """Fit on normalised train data and return normalised validation predictions."""
     print(f"--------------------------------------------------------------------{name}")
     set_seed()
@@ -123,7 +123,8 @@ def fit_predict(name, model, train_inputs, train_target, validation_inputs):
         print(f"{name} training device: {device}{device_name}")
 
     training_start = time.perf_counter()
-    model.fit(*train_inputs, train_target)
+
+    model.fit(*train_inputs, train_target, **fit_kwargs)
 
     prediction_start = time.perf_counter()
     pred_normalized = model.predict(*validation_inputs)
@@ -162,9 +163,9 @@ def _run_cgm(name, model, d):
     return evaluate_curve(name, denormalize(pred, d['y_mean'], d['y_std']), d)
 
 
-def _run_food(name, model, d, train_inputs, validation_inputs):
+def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None):
     """Food-only curve models: predict the change, add the baseline back -> absolute glucose."""
-    pred = fit_predict(name, model, train_inputs, d['train_dy'], validation_inputs)
+    pred = fit_predict(name, model, train_inputs, d['train_dy'], validation_inputs, **(fit_kwargs or {}))
     pred = d['validation_baseline'][:, None] + denormalize(pred, d['dy_mean'], d['dy_std'])
     return evaluate_curve(name, pred, d)
 
@@ -249,14 +250,15 @@ def run_food_iauc_boost(d):
 
 # ======================================================================== combined CGM, Food model
 
-def run_combined_transformer(d):
+def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None):
     set_seed()
-    model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1])
+    model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
     return _run_food(
         'combined_transformer', model, d,
         train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
         validation_inputs=(d['validation_X'], d['validation_tok'],
                            d['validation_mask'], d['validation_gap']),
+        fit_kwargs=fit_kwargs
     )
 
 
@@ -300,16 +302,16 @@ def main():
 """
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
-        'combined_transformer': run_combined_transformer(d),
+        #'combined_transformer': run_combined_transformer(d),
     }
 
     """run_iauc_mean(d)
     run_cgm_iauc_ridge(d)
     run_cgm_iauc_boost(d)
     run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)"""
+    run_food_iauc_boost(d)
     run_combined_iauc_ridge(d)
-    run_combined_iauc_boost(d)
+    run_combined_iauc_boost(d)"""
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")
