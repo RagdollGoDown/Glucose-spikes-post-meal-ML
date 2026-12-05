@@ -45,6 +45,7 @@ def prepare_data(data_dir=DATA_DIR):
     validation_meal_ids, validation_X, validation_y = windows_to_arrays(food_windows, 'validation')
     print(f"validation: {len(validation_meal_ids)} meals, history {validation_X.shape}, target {validation_y.shape}")
     validation_pids = meal_participants(food_windows, validation_meal_ids)
+    train_pids = meal_participants(food_windows, train_meal_ids)
 
     # Meal tokens for the same meals, in the same order.
     # Prior meals come from the dicts of ALL meals of that split, valid anchor or not.
@@ -101,6 +102,9 @@ def prepare_data(data_dir=DATA_DIR):
         'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
 
         'train_gap': train_gap, 'validation_gap': validation_gap,
+
+        # Participant of each train meal (same order as the train arrays), for participant-level splits
+        'train_pids': train_pids,
 
         # Validation ground truth and evaluation info (mmol/L, mmol*h/L)
         'validation_y': validation_y,
