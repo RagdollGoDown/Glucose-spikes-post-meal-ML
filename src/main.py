@@ -79,6 +79,10 @@ def prepare_data():
     dy_mean, dy_std = train_dy.mean(axis=0), train_dy.std(axis=0)
     iauc_mean, iauc_std = train_iauc.mean(), train_iauc.std()
 
+    # log1p(iAUC) removes most of the right skew (skew 1.77 -> 0.56 on train); zeros stay 0
+    train_log_iauc = np.log1p(train_iauc)
+    log_iauc_mean, log_iauc_std = train_log_iauc.mean(), train_log_iauc.std()
+
     tok_mean, tok_std = extract_token_stats(train_tok, train_mask)
     train_tokn = normalize_tokens(train_tok, train_mask, tok_mean, tok_std)
     validation_tokn = normalize_tokens(validation_tok, validation_mask, tok_mean, tok_std)
@@ -99,6 +103,8 @@ def prepare_data():
         # Direct iAUC target, as a column so every model gets a 2-D target
         'train_iauc': normalize(train_iauc, iauc_mean, iauc_std)[:, None],
         'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
+        'train_log_iauc': normalize(train_log_iauc, log_iauc_mean, log_iauc_std)[:, None],
+        'log_iauc_mean': log_iauc_mean, 'log_iauc_std': log_iauc_std,
 
         'train_gap': train_gap, 'validation_gap': validation_gap,
 
@@ -173,12 +179,19 @@ def _run_food_flat(name, model, d):
     return _run_food(name, model, d, (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
 
 
-def _run_iauc(name, model, d, train_inputs, validation_inputs):
-    """Direct iAUC models: predict positive iAUC as one number (slide 2)."""
-    pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
-    pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
+def _run_iauc(name, model, d, train_inputs, validation_inputs, log_target=False):
+    """Direct iAUC models: predict positive iAUC as one number (slide 2).
+    With log_target, the model is trained on standardised log1p(iAUC) and its predictions
+    are mapped back with expm1, so it is scored in mmol*h/L like every other model."""
+    if log_target:
+        pred = fit_predict(name, model, train_inputs, d['train_log_iauc'], validation_inputs)
+        pred = np.expm1(denormalize(np.asarray(pred).reshape(-1), d['log_iauc_mean'], d['log_iauc_std']))
+    else:
+        pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
+        pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
     pred = np.clip(pred, 0, None)   # positive iAUC cannot be negative
-    report_iauc(f"{name} (direct)", pred, d['validation_iauc'], d['validation_pids'])
+    label = "direct, log1p target" if log_target else "direct"
+    report_iauc(f"{name} ({label})", pred, d['validation_iauc'], d['validation_pids'])
     return pred
 
 
@@ -289,6 +302,7 @@ def run_combined_iauc_transformer(d):
         train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
         validation_inputs=(d['validation_X'], d['validation_tok'],
                            d['validation_mask'], d['validation_gap']),
+        log_target=True,
     )
 
 
