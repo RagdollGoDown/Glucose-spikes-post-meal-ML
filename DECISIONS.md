@@ -203,6 +203,51 @@ bottom. Entries are never deleted: a replaced decision is marked
 - Evidence: not measured. The difference between the two sets of statistics has not
   been computed.
 
+### D-012: Optional early stopping for the combined Transformer
+- Date: 2026-12-05
+- Status: Superseded by D-013 (was: Proposed; the code was removed before review)
+- Commit: never committed
+- Decision: `CombinedTransformerModel.fit` can take a validation set. It then
+  computes the validation MSE (normalised change target, same as the training loss)
+  after every epoch, stops after `patience` epochs (default 10) without improvement,
+  and restores the weights of the best epoch (`best_epoch`). Off by default:
+  `main.py` still trains a fixed number of epochs; `run_combined_transformer(...,
+  early_stopping=True)` turns it on, meant for hyperparameter tuning with Optuna.
+- Why: tuning the epoch count as an Optuna parameter wastes trials, because a long
+  run already passes through every shorter one. Stopping on the validation loss
+  chooses the epoch count in one run and lets Optuna prune bad trials early.
+  Caveat: the epoch count is then chosen on Cohort B validation, so validation
+  scores of a tuned model are slightly optimistic. Alternatives: a participant-level
+  split of train for stopping/tuning, or fixing the epoch count found here
+  (`best_epoch`) for the final model.
+- Evidence: not measured on the real data. Checked on synthetic data only (stops
+  `patience` epochs after the best one and restores it; no change without `val`).
+
+### D-013: Early stopping on a participant-level hold-out from train
+- Date: 2026-12-05
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: the three Transformers (`run_cgm_transformer`, `run_food_transformer`,
+  `run_combined_transformer`, each with `stop_ratio=r`) hold out a random share
+  `r` of the Cohort B train PARTICIPANTS (`stop_mask` in `data.py`, seed `SEED`), with
+  all their meals, as an early-stopping set. The model trains on the other train
+  meals, computes the MSE on the hold-out after each epoch (normalised, in the space of
+  each model's own training target: absolute glucose for the CGM model, change for the
+  others), stops after `patience` epochs without improvement
+  (`EarlyStopping`, default 10) and restores the best epoch. `stop_ratio=None` (the
+  default, used by `main()`) keeps the fixed number of epochs on all train meals.
+- Why: replaces D-012, which stopped on Cohort B validation and so made validation
+  scores optimistic. The hold-out is drawn by participant because meals of one person
+  are correlated: a per-meal split would make the stopping loss too good. The seed is
+  fixed so every Optuna trial uses the same split.
+- Consequences: with a hold-out, the Transformers train on fewer meals than ridge and
+  boosting, which use all of train. Open: retrain on all of train for `best_epoch`
+  epochs for the final model, or report the difference. The normalisation statistics
+  still come from all of train, hold-out included (negligible for stopping).
+- Evidence: not measured on the real data. Checked on synthetic data only: the split
+  keeps participants on one side, stops `patience` epochs after the best epoch and
+  restores it; without `stop_ratio` training is unchanged.
+
 ### D-014: Direct iAUC Transformer (`combined_iauc_transformer`)
 - Date: 2026-12-06
 - Status: Proposed (for team review); its training target is changed by D-015
