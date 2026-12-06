@@ -322,6 +322,16 @@ class CombinedTransformerModel(nn.Module):
         return pred.cpu().numpy()
 
 
+class CombinedIAUCTransformerModel(CombinedTransformerModel):
+    """Direct iAUC variant: same architecture and training loop as CombinedTransformerModel,
+    trained separately, with a head that outputs ONE value (standardised positive iAUC
+    over 0-120 min) instead of the 8-point curve."""
+
+    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
+                 hidden_layer=64, n_layers=2):
+        super().__init__(n_features, d_model, num_heads, dropout, hidden_layer, n_layers)
+        self.head = nn.Linear(d_model, 1)                                  # (b, 1)
+
 
 class _Block(nn.Module):
     """Pre-norm Transformer block: LayerNorm -> MHA -> skip, then LayerNorm -> MLP -> skip.

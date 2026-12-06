@@ -7,7 +7,7 @@ from data import (
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
-    get_torch_device
+    CombinedIAUCTransformerModel, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
 import time
@@ -281,6 +281,17 @@ def run_combined_iauc_boost(d):
                      _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
 
 
+def run_combined_iauc_transformer(d):
+    set_seed()
+    model = CombinedIAUCTransformerModel(n_features=d['train_tok'].shape[-1])
+    return _run_iauc(
+        'combined_iauc_transformer', model, d,
+        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        validation_inputs=(d['validation_X'], d['validation_tok'],
+                           d['validation_mask'], d['validation_gap']),
+    )
+
+
 # ====================================================================== main
 
 def main():
@@ -310,6 +321,7 @@ def main():
     run_food_iauc_boost(d)"""
     run_combined_iauc_ridge(d)
     run_combined_iauc_boost(d)
+    run_combined_iauc_transformer(d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")
