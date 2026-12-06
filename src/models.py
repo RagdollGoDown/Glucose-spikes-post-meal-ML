@@ -323,6 +323,68 @@ class CombinedTransformerModel(nn.Module):
 
 
 
+class MLPModel(nn.Module):
+    """Small feed-forward network (no attention) on the flattened inputs, as a baseline for the Transformers.
+    Same target and same training loop as the Transformers, so only the architecture differs."""
+
+    def __init__(self, n_inputs, hidden_1=96, hidden_2=64, dropout=0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_inputs, hidden_1),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_1, hidden_2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_2, N_HORIZONS),
+        )
+
+    def forward(self, x):
+        # x: (batch, n_inputs) flattened inputs
+        return self.net(x)                                      # (batch, 8)
+
+    def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256):
+        # Same loop as the Transformers: Adam, MSE, fixed number of epochs
+        device = get_torch_device()
+        self.to(device)
+        X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        y = torch.as_tensor(y, dtype=torch.float32, device=device)
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+        loss_fn = nn.MSELoss()
+
+        self.train()
+        start_time = time.perf_counter()
+
+        print("Start training")
+        for e in range(epochs):
+            order = torch.randperm(len(X), device=device)
+            total = torch.zeros((), device=device)
+            for start in range(0, len(X), batch_size):
+                idx = order[start:start + batch_size]
+                optimizer.zero_grad()
+                loss = loss_fn(self(X[idx]), y[idx])
+                loss.backward()
+                optimizer.step()
+                total += loss.detach() * len(idx)
+
+            print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
+                  f"({time.perf_counter() - start_time:.1f} s)")
+
+        return self
+
+    def predict(self, X):
+        self.eval()
+        device = next(self.parameters()).device
+        with torch.no_grad():
+            pred = self(torch.as_tensor(X, dtype=torch.float32, device=device))
+        return pred.cpu().numpy()
+
+
+def count_parameters(model):
+    """Number of trainable parameters, to check that the models being compared have a similar size."""
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
 class _Block(nn.Module):
     """Pre-norm Transformer block: LayerNorm -> MHA -> skip, then LayerNorm -> MLP -> skip.
     the layers are a loop"""

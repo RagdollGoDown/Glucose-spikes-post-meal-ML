@@ -7,7 +7,7 @@ from data import (
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
-    get_torch_device
+    MLPModel, count_parameters, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
 import time
@@ -121,6 +121,7 @@ def fit_predict(name, model, train_inputs, train_target, validation_inputs):
         device = get_torch_device()
         device_name = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
         print(f"{name} training device: {device}{device_name}")
+        print(f"{name} trainable parameters: {count_parameters(model)}")
 
     training_start = time.perf_counter()
     model.fit(*train_inputs, train_target)
@@ -269,6 +270,27 @@ def run_combined_boost(d):
     return _run_food('combined_boost', GradientBoostingModel(), d,
                      _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
 
+# ====================================================================== MLP baselines (no attention)
+
+def run_cgm_mlp(d):
+    set_seed()
+    return _run_cgm('cgm_mlp', MLPModel(n_inputs=d['train_X'].shape[1]), d)
+
+
+def run_food_mlp(d):
+    set_seed()
+    n_inputs = _flat_tokens(d['train_tok']).shape[1]
+    # Smaller hidden layers so its size matches the food Transformer (~9k parameters)
+    return _run_food_flat('food_mlp', MLPModel(n_inputs=n_inputs, hidden_1=64, hidden_2=48), d)
+
+
+def run_combined_mlp(d):
+    set_seed()
+    n_inputs = _combined_inputs(d, 'train')[0].shape[1]
+    return _run_food('combined_mlp', MLPModel(n_inputs=n_inputs), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
+
 # ==================================================================== Combined IAUC model
 
 def run_combined_iauc_ridge(d):
@@ -288,35 +310,49 @@ def main():
 
     # Comment out the models you don't want to run
     curves = {
-        """'persistence': run_persistence(d),
+        'persistence': run_persistence(d),
         'cgm_ridge': run_cgm_ridge(d),
         'cgm_boost': run_cgm_boost(d),
         'cgm_transformer': run_cgm_transformer(d),
+        'cgm_mlp': run_cgm_mlp(d),
 
         'food_mean': run_food_mean(d),
         'food_ridge': run_food_ridge(d),
         'food_boost': run_food_boost(d),
         'food_transformer': run_food_transformer(d),
-"""
+        'food_mlp': run_food_mlp(d),
+
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
         'combined_transformer': run_combined_transformer(d),
+        'combined_mlp': run_combined_mlp(d),
     }
 
-    """run_iauc_mean(d)
+    run_iauc_mean(d)
     run_cgm_iauc_ridge(d)
     run_cgm_iauc_boost(d)
     run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)"""
+    run_food_iauc_boost(d)
     run_combined_iauc_ridge(d)
     run_combined_iauc_boost(d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")
-    pairs = [('cgm_transformer', 'cgm_boost'), ('food_transformer', 'food_boost'),
-             ('food_boost', 'food_mean'), ('cgm_transformer', 'food_transformer'),
-             ('combined_transformer', 'cgm_transformer'),
-    ('combined_transformer', 'food_transformer'), ('combined_transformer', 'combined_boost'), ('combined_boost', 'cgm_boost')]
+    pairs = [
+        ('cgm_transformer', 'cgm_boost'),
+        ('food_transformer', 'food_boost'),
+        ('food_boost', 'food_mean'),
+        ('cgm_transformer', 'food_transformer'),
+        ('combined_transformer', 'cgm_transformer'),
+        ('combined_transformer', 'food_transformer'),
+        ('combined_transformer', 'combined_boost'),
+        ('combined_boost', 'cgm_boost'),
+        # Transformer vs MLP: same inputs and training, only attention differs
+        ('cgm_transformer', 'cgm_mlp'),
+        ('food_transformer', 'food_mlp'),
+        ('combined_transformer', 'combined_mlp'),
+        ('combined_mlp', 'combined_boost'),
+    ]
     for a, b in pairs:
         if a in curves and b in curves:
             compare_curves(a, curves[a], b, curves[b], d['validation_y'], d['validation_pids'])
