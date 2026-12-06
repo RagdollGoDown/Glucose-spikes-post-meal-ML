@@ -19,10 +19,10 @@ DATA_DIR = "transformer_data"
 SEED = 42
 
 
-def set_seed():
+def set_seed(seed=SEED):
     """Reseed before each model, so its result does not depend on which other models ran first."""
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
 
 
 # ====================================================================== data preparation
@@ -118,10 +118,10 @@ def prepare_data(data_dir=DATA_DIR):
 
 # ====================================================================== shared fit/predict step
 
-def fit_predict(name, model, train_inputs, train_target, validation_inputs, **fit_kwargs):
+def fit_predict(name, model, train_inputs, train_target, validation_inputs, seed=SEED, **fit_kwargs):
     """Fit on normalised train data and return normalised validation predictions."""
     print(f"--------------------------------------------------------------------{name}")
-    set_seed()
+    set_seed(seed)
     if isinstance(model, torch.nn.Module):
         device = get_torch_device()
         device_name = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
@@ -162,21 +162,23 @@ def _combined_inputs(d, split):
     return (_flat_combined(d[f'{split}_X'], d[f'{split}_tok'], d[f'{split}_gap']),)
 
 
-def _run_cgm(name, model, d, train_inputs=None, train_target=None, fit_kwargs=None):
+def _run_cgm(name, model, d, train_inputs=None, train_target=None, fit_kwargs=None, seed=SEED):
     """CGM-only curve models: 48-step history -> absolute glucose.
     train_inputs / train_target default to all train meals; pass subsets together."""
     if train_inputs is None:
         train_inputs, train_target = (d['train_X'],), d['train_y']
-    pred = fit_predict(name, model, train_inputs, train_target, (d['validation_X'],), **(fit_kwargs or {}))
+    pred = fit_predict(name, model, train_inputs, train_target, (d['validation_X'],),
+                       seed=seed, **(fit_kwargs or {}))
     return evaluate_curve(name, denormalize(pred, d['y_mean'], d['y_std']), d)
 
 
-def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None, train_target=None):
+def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None, train_target=None, seed=SEED):
     """Food-only curve models: predict the change, add the baseline back -> absolute glucose.
     train_target defaults to all of d['train_dy']; pass a subset when train_inputs are a subset."""
     if train_target is None:
         train_target = d['train_dy']
-    pred = fit_predict(name, model, train_inputs, train_target, validation_inputs, **(fit_kwargs or {}))
+    pred = fit_predict(name, model, train_inputs, train_target, validation_inputs,
+                       seed=seed, **(fit_kwargs or {}))
     pred = d['validation_baseline'][:, None] + denormalize(pred, d['dy_mean'], d['dy_std'])
     return evaluate_curve(name, pred, d)
 
@@ -190,6 +192,8 @@ def _early_stopping_split(d, train_inputs, train_target, stop_ratio, stop_kwargs
     Returns (train_inputs, train_target, extra fit kwargs): the inputs and target without the
     held-out meals, plus {'val': ..., 'early_stopping': EarlyStopping(**stop_kwargs)} for fit.
     With stop_ratio=None everything is returned unchanged with no extra fit kwargs.
+    The split always uses the fixed SEED, not a runner's seed: runs with different seeds
+    differ only in initialisation and batch order, and stop on the same participants.
     """
     if stop_ratio is None:
         return train_inputs, train_target, {}
@@ -228,14 +232,16 @@ def run_cgm_boost(d):
     return _run_cgm('cgm_boost', GradientBoostingModel(), d)
 
 
-def run_cgm_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
-    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
-    set_seed()
+def run_cgm_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None,
+                        seed=SEED):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split.
+    seed: initialisation and batch order (the early-stopping split stays fixed)."""
+    set_seed(seed)
     model = CGMHistTransformerModel(**(model_kwargs or {}))
     train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
         d, (d['train_X'],), d['train_y'], stop_ratio, stop_kwargs)
     return _run_cgm('cgm_transformer', model, d, train_inputs, train_target,
-                    fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs})
+                    fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs}, seed=seed)
 
 
 # ====================================================================== curve models: food only
@@ -253,9 +259,11 @@ def run_food_boost(d):
     return _run_food_flat('food_boost', GradientBoostingModel(), d)
 
 
-def run_food_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
-    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
-    set_seed()
+def run_food_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None,
+                         seed=SEED):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split.
+    seed: initialisation and batch order (the early-stopping split stays fixed)."""
+    set_seed(seed)
     model = MealTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
     train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
         d, (d['train_tok'], d['train_mask']), d['train_dy'], stop_ratio, stop_kwargs)
@@ -263,7 +271,7 @@ def run_food_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None,
                      train_inputs=train_inputs,
                      validation_inputs=(d['validation_tok'], d['validation_mask']),
                      fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs},
-                     train_target=train_target)
+                     train_target=train_target, seed=seed)
 
 
 # ====================================================================== direct iAUC models
@@ -291,9 +299,11 @@ def run_food_iauc_boost(d):
 
 # ======================================================================== combined CGM, Food model
 
-def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
-    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
-    set_seed()
+def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None,
+                             seed=SEED):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split.
+    seed: initialisation and batch order (the early-stopping split stays fixed)."""
+    set_seed(seed)
     model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
     train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
         d, (d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']), d['train_dy'],
@@ -307,6 +317,7 @@ def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=N
                            d['validation_mask'], d['validation_gap']),
         fit_kwargs=fit_kwargs,
         train_target=train_target,
+        seed=seed,
     )
 
 
