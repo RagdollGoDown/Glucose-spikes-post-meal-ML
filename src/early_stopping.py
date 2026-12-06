@@ -17,7 +17,7 @@ class EarlyStopping:
         early_stopping.restore(model)
     """
 
-    def __init__(self, patience=10, on_epoch=None):
+    def __init__(self, patience=5, on_epoch=None):
         """
         Args:
             patience (int): epochs without a lower validation loss before stopping.
