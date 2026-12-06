@@ -10,6 +10,8 @@ from models import (
     CombinedIAUCTransformerModel, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
+import os
+import subprocess
 import time
 import torch
 import numpy as np
@@ -306,36 +308,79 @@ def run_combined_iauc_transformer(d):
     )
 
 
+# ====================================================================== saving
+
+RESULTS_DIR = "results"
+
+
+def _git_tag():
+    """Short commit hash, with '-dirty' if tracked files have uncommitted changes."""
+    def git(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+    commit = git("rev-parse", "--short", "HEAD") or "nogit"
+    return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
+
+
+def save_predictions(curves, iaucs, d):
+    """
+    Save validation predictions and ground truth to results/ so they can be plotted
+    without retraining. results/ is git-ignored: the arrays are participant-level data.
+
+    Keys: 'curve__<model>' (n, 8) mmol/L, 'iauc__<model>' (n,) mmol*h/L, plus the
+    validation targets, baseline, observed iAUC, participant ids and meal-in-target flag.
+    """
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    path = os.path.join(RESULTS_DIR, f"predictions_{_git_tag()}_{time.strftime('%Y%m%d-%H%M%S')}.npz")
+    arrays = {f"curve__{name}": np.asarray(pred) for name, pred in curves.items()}
+    arrays.update({f"iauc__{name}": np.asarray(pred) for name, pred in iaucs.items()})
+    np.savez(
+        path, **arrays,
+        validation_y=d['validation_y'],
+        validation_baseline=d['validation_baseline'],
+        validation_iauc=d['validation_iauc'],
+        validation_pids=np.asarray(d['validation_pids']).astype(str),
+        validation_meal_in_target=d['validation_meal_in_target'],
+    )
+    print(f"predictions saved to {path}")
+    return path
+
+
 # ====================================================================== main
 
 def main():
     d = prepare_data()
 
-    # Comment out the models you don't want to run
+    # Comment out (with #) the models you don't want to run.
+    # Not with a """ string: Python glues it to the next key and renames that model.
     curves = {
-        """'persistence': run_persistence(d),
-        'cgm_ridge': run_cgm_ridge(d),
-        'cgm_boost': run_cgm_boost(d),
-        'cgm_transformer': run_cgm_transformer(d),
+        # 'persistence': run_persistence(d),
+        # 'cgm_ridge': run_cgm_ridge(d),
+        # 'cgm_boost': run_cgm_boost(d),
+        # 'cgm_transformer': run_cgm_transformer(d),
 
-        'food_mean': run_food_mean(d),
-        'food_ridge': run_food_ridge(d),
-        'food_boost': run_food_boost(d),
-        'food_transformer': run_food_transformer(d),
-"""
+        # 'food_mean': run_food_mean(d),
+        # 'food_ridge': run_food_ridge(d),
+        # 'food_boost': run_food_boost(d),
+        # 'food_transformer': run_food_transformer(d),
+
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
         'combined_transformer': run_combined_transformer(d),
     }
 
-    """run_iauc_mean(d)
-    run_cgm_iauc_ridge(d)
-    run_cgm_iauc_boost(d)
-    run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)"""
-    run_combined_iauc_ridge(d)
-    run_combined_iauc_boost(d)
-    run_combined_iauc_transformer(d)
+    # Direct iAUC models: one number per meal (mmol*h/L)
+    iaucs = {
+        # 'iauc_mean': run_iauc_mean(d),
+        # 'cgm_iauc_ridge': run_cgm_iauc_ridge(d),
+        # 'cgm_iauc_boost': run_cgm_iauc_boost(d),
+        # 'food_iauc_ridge': run_food_iauc_ridge(d),
+        # 'food_iauc_boost': run_food_iauc_boost(d),
+        'combined_iauc_ridge': run_combined_iauc_ridge(d),
+        'combined_iauc_boost': run_combined_iauc_boost(d),
+        'combined_iauc_transformer': run_combined_iauc_transformer(d),
+    }
+
+    save_predictions(curves, iaucs, d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")

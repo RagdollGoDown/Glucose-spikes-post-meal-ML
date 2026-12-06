@@ -203,6 +203,64 @@ bottom. Entries are never deleted: a replaced decision is marked
 - Evidence: not measured. The difference between the two sets of statistics has not
   been computed.
 
+### D-014: Direct iAUC Transformer (`combined_iauc_transformer`)
+- Date: 2026-12-06
+- Status: Proposed (for team review); its training target is changed by D-015
+- Commit: 85606ec
+- Decision: add `CombinedIAUCTransformerModel`, the combined Transformer (same
+  architecture, inputs and training loop) with a head that outputs one value: positive
+  iAUC over 0-120 min, standardised with train mean/std (`train_iauc`). It is trained
+  separately from the curve model and goes through `_run_iauc`, like the direct-iAUC
+  ridge and boosting: denormalised, clipped at 0, scored by `report_iauc` on the same
+  validation meals. Loss: MSE on the standardised iAUC, the same as the other models.
+- Why: requested by the supervisor. Hypothesis to test: predicting iAUC directly beats
+  computing it from the predicted curve (`combined_transformer (curve-derived)`),
+  because the loss then matches the reported metric. Against it: the scalar target
+  gives one training signal per meal instead of 8, and its distribution is skewed
+  (non-negative, many values near 0, long right tail), which MSE handles poorly.
+  Alternative considered: a constructor argument for the output size on the existing
+  class; a subclass was preferred so the variant is a separate, named model.
+- Evidence: not measured on the real data. Checked on random data only: trains and
+  returns shape (n, 1).
+
+### D-015: The direct-iAUC Transformer trains on log1p(iAUC)
+- Date: 2026-12-06
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: `run_combined_iauc_transformer` passes `log_target=True` to `_run_iauc`.
+  The model is trained (MSE) on `log1p(iAUC)`, standardised with its own train
+  mean/std (`train_log_iauc`). Predictions are mapped back with `expm1`, clipped at 0
+  and scored in mmol*h/L by `report_iauc`, like every other model. The direct-iAUC
+  ridge and boosting keep the raw target (`log_target=False`, the default).
+- Why: positive iAUC is right-skewed (train skew 1.77, 15% exactly 0, 99th percentile
+  5.5 mmol*h/L), so with MSE a few large spikes dominate the loss. `log1p` brings the
+  skew to 0.56 and keeps zeros at 0; it does not remove the pile of zeros. Known cost:
+  `expm1` of a mean in log space predicts lower than the mean in mmol*h/L, so
+  predictions are biased low. Caveat for comparisons: the Transformer now differs from
+  the direct-iAUC ridge/boosting in both model and target scale.
+- Evidence: Cohort B validation (6,230 meals), on the flat combined features:
+  `combined_iauc_ridge` MAE pooled 0.679 [0.650, 0.712] raw vs 0.635 [0.601, 0.674]
+  log1p; bias +0.069 [+0.010, +0.128] raw vs -0.132 [-0.191, -0.073] log1p. Mean model:
+  MAE 0.937 vs 0.887, bias +0.036 vs -0.247.
+  Transformer (2026-12-06, eb76bfd + uncommitted log1p change, CPU, 20 epochs), on a
+  random 500 validation meals (80 participants, seed 42) only: MAE pooled 0.608
+  [0.545, 0.684] raw vs 0.591 [0.533, 0.667] log1p; bias -0.141 [-0.229, -0.062] raw
+  vs -0.169 [-0.251, -0.093] log1p. Intervals overlap; no paired test was run.
+
+### D-016: Transformers train for 10 epochs by default (was 20)
+- Date: 2026-12-06
+- Status: Proposed (for team review)
+- Commit: pending (branch `feat/iauc-ppg-outputs`)
+- Decision: the default `epochs` of `CGMHistTransformerModel.fit`,
+  `MealTransformerModel.fit` and `CombinedTransformerModel.fit` (and so
+  `CombinedIAUCTransformerModel`) goes from 20 to 10. Fixed count, no early stopping on
+  this branch.
+- Why: shorter CPU runs for a comparison of the current models (about 20-25 min per
+  Transformer at 20 epochs with the earlier, smaller defaults). Cost: the 500-meal iAUC
+  runs (D-015) still had a decreasing train loss at epoch 20, so 10 epochs likely
+  under-trains the Transformers relative to ridge/boosting.
+- Evidence: not measured at 10 epochs.
+
 ---
 
 ## Open questions
@@ -274,3 +332,9 @@ in them still hold, but references to code may not.
   2. Must the history cover the full 11h45, or can a meal be kept with a shorter
      history, its missing steps padded and masked? Affects 5,180 meals (first reading
      too late); 141 more have fewer than 2 readings in the window.
+- **O-10: iAUC target scale.** (2026-12-06) The direct-iAUC models (D-014) train with
+  MSE on standardised positive iAUC, which is non-negative, often near 0 and
+  right-skewed, so a few large spikes dominate the loss. Options: train on
+  `log1p(iAUC)`, or use a different loss. Not yet decided or measured.
+  Update 2026-12-06: the direct-iAUC Transformer uses `log1p` (D-015). Still open:
+  whether ridge/boosting should use it too, and whether to correct the low bias.
