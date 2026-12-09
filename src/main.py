@@ -2,14 +2,17 @@ from data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
     meals_to_tokens, extract_token_stats, normalize_tokens,
-    meal_participants, positive_iauc, anchor_gaps
+    meal_participants, positive_iauc, anchor_gaps, stop_mask
 )
+from early_stopping import EarlyStopping
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
-    MLPModel, count_parameters, get_torch_device
+    CombinedIAUCTransformerModel, MLPModel, count_parameters, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
+import os
+import subprocess
 import time
 import torch
 import numpy as np
@@ -26,15 +29,15 @@ def set_seed():
 
 # ====================================================================== data preparation
 
-def prepare_data():
+def prepare_data(data_dir=DATA_DIR):
     """
     Load the data and build every input/target used by the models.
     All normalisation statistics come from the training split only.
     """
     train_meals, validation_meals, food_windows = load_data(
-        f"{DATA_DIR}/glucose.csv",
-        f"{DATA_DIR}/food.csv",
-        f"{DATA_DIR}/metadata.csv",
+        f"{data_dir}/glucose.csv",
+        f"{data_dir}/food.csv",
+        f"{data_dir}/metadata.csv",
     )
     print(f"train participants: {len(train_meals)}, validation participants: {len(validation_meals)}")
     print(f"food windows: {len(food_windows)}")
@@ -45,6 +48,7 @@ def prepare_data():
     validation_meal_ids, validation_X, validation_y = windows_to_arrays(food_windows, 'validation')
     print(f"validation: {len(validation_meal_ids)} meals, history {validation_X.shape}, target {validation_y.shape}")
     validation_pids = meal_participants(food_windows, validation_meal_ids)
+    train_pids = meal_participants(food_windows, train_meal_ids)
 
     # Meal tokens for the same meals, in the same order.
     # Prior meals come from the dicts of ALL meals of that split, valid anchor or not.
@@ -79,6 +83,10 @@ def prepare_data():
     dy_mean, dy_std = train_dy.mean(axis=0), train_dy.std(axis=0)
     iauc_mean, iauc_std = train_iauc.mean(), train_iauc.std()
 
+    # log1p(iAUC) removes most of the right skew (skew 1.77 -> 0.56 on train); zeros stay 0
+    train_log_iauc = np.log1p(train_iauc)
+    log_iauc_mean, log_iauc_std = train_log_iauc.mean(), train_log_iauc.std()
+
     tok_mean, tok_std = extract_token_stats(train_tok, train_mask)
     train_tokn = normalize_tokens(train_tok, train_mask, tok_mean, tok_std)
     validation_tokn = normalize_tokens(validation_tok, validation_mask, tok_mean, tok_std)
@@ -99,8 +107,13 @@ def prepare_data():
         # Direct iAUC target, as a column so every model gets a 2-D target
         'train_iauc': normalize(train_iauc, iauc_mean, iauc_std)[:, None],
         'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
+        'train_log_iauc': normalize(train_log_iauc, log_iauc_mean, log_iauc_std)[:, None],
+        'log_iauc_mean': log_iauc_mean, 'log_iauc_std': log_iauc_std,
 
         'train_gap': train_gap, 'validation_gap': validation_gap,
+
+        # Participant of each train meal (same order as the train arrays), for participant-level splits
+        'train_pids': train_pids,
 
         # Validation ground truth and evaluation info (mmol/L, mmol*h/L)
         'validation_y': validation_y,
@@ -113,7 +126,7 @@ def prepare_data():
 
 # ====================================================================== shared fit/predict step
 
-def fit_predict(name, model, train_inputs, train_target, validation_inputs):
+def fit_predict(name, model, train_inputs, train_target, validation_inputs, **fit_kwargs):
     """Fit on normalised train data and return normalised validation predictions."""
     print(f"--------------------------------------------------------------------{name}")
     set_seed()
@@ -124,7 +137,8 @@ def fit_predict(name, model, train_inputs, train_target, validation_inputs):
         print(f"{name} trainable parameters: {count_parameters(model)}")
 
     training_start = time.perf_counter()
-    model.fit(*train_inputs, train_target)
+
+    model.fit(*train_inputs, train_target, **fit_kwargs)
 
     prediction_start = time.perf_counter()
     pred_normalized = model.predict(*validation_inputs)
@@ -157,29 +171,62 @@ def _combined_inputs(d, split):
     return (_flat_combined(d[f'{split}_X'], d[f'{split}_tok'], d[f'{split}_gap']),)
 
 
-def _run_cgm(name, model, d):
-    """CGM-only curve models: 48-step history -> absolute glucose."""
-    pred = fit_predict(name, model, (d['train_X'],), d['train_y'], (d['validation_X'],))
+def _run_cgm(name, model, d, train_inputs=None, train_target=None, fit_kwargs=None):
+    """CGM-only curve models: 48-step history -> absolute glucose.
+    train_inputs / train_target default to all train meals; pass subsets together."""
+    if train_inputs is None:
+        train_inputs, train_target = (d['train_X'],), d['train_y']
+    pred = fit_predict(name, model, train_inputs, train_target, (d['validation_X'],), **(fit_kwargs or {}))
     return evaluate_curve(name, denormalize(pred, d['y_mean'], d['y_std']), d)
 
 
-def _run_food(name, model, d, train_inputs, validation_inputs):
-    """Food-only curve models: predict the change, add the baseline back -> absolute glucose."""
-    pred = fit_predict(name, model, train_inputs, d['train_dy'], validation_inputs)
+def _run_food(name, model, d, train_inputs, validation_inputs, fit_kwargs=None, train_target=None):
+    """Food-only curve models: predict the change, add the baseline back -> absolute glucose.
+    train_target defaults to all of d['train_dy']; pass a subset when train_inputs are a subset."""
+    if train_target is None:
+        train_target = d['train_dy']
+    pred = fit_predict(name, model, train_inputs, train_target, validation_inputs, **(fit_kwargs or {}))
     pred = d['validation_baseline'][:, None] + denormalize(pred, d['dy_mean'], d['dy_std'])
     return evaluate_curve(name, pred, d)
+
+
+def _early_stopping_split(d, train_inputs, train_target, stop_ratio, stop_kwargs=None):
+    """
+    Hold out a share stop_ratio of the train PARTICIPANTS (all their meals) as an early-stopping set.
+
+    train_inputs: tuple of arrays aligned with the train meals; train_target: the model's own
+    (normalised) target, so the stopping loss is in the same space as the training loss.
+    Returns (train_inputs, train_target, extra fit kwargs): the inputs and target without the
+    held-out meals, plus {'val': ..., 'early_stopping': EarlyStopping(**stop_kwargs)} for fit.
+    With stop_ratio=None everything is returned unchanged with no extra fit kwargs.
+    """
+    if stop_ratio is None:
+        return train_inputs, train_target, {}
+    m = stop_mask(d['train_pids'], stop_ratio, seed=SEED)
+    print(f"early-stopping set: {len(np.unique(d['train_pids'][m]))} participants, "
+          f"{m.sum()} of {len(m)} train meals ({m.mean():.1%})")
+    extra = {'val': tuple(a[m] for a in train_inputs) + (train_target[m],),
+             'early_stopping': EarlyStopping(**(stop_kwargs or {}))}
+    return tuple(a[~m] for a in train_inputs), train_target[~m], extra
 
 
 def _run_food_flat(name, model, d):
     return _run_food(name, model, d, (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
 
 
-def _run_iauc(name, model, d, train_inputs, validation_inputs):
-    """Direct iAUC models: predict positive iAUC as one number (slide 2)."""
-    pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
-    pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
+def _run_iauc(name, model, d, train_inputs, validation_inputs, log_target=False):
+    """Direct iAUC models: predict positive iAUC as one number (slide 2).
+    With log_target, the model is trained on standardised log1p(iAUC) and its predictions
+    are mapped back with expm1, so it is scored in mmol*h/L like every other model."""
+    if log_target:
+        pred = fit_predict(name, model, train_inputs, d['train_log_iauc'], validation_inputs)
+        pred = np.expm1(denormalize(np.asarray(pred).reshape(-1), d['log_iauc_mean'], d['log_iauc_std']))
+    else:
+        pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
+        pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
     pred = np.clip(pred, 0, None)   # positive iAUC cannot be negative
-    report_iauc(f"{name} (direct)", pred, d['validation_iauc'], d['validation_pids'])
+    label = "direct, log1p target" if log_target else "direct"
+    report_iauc(f"{name} ({label})", pred, d['validation_iauc'], d['validation_pids'])
     return pred
 
 
@@ -197,9 +244,14 @@ def run_cgm_boost(d):
     return _run_cgm('cgm_boost', GradientBoostingModel(), d)
 
 
-def run_cgm_transformer(d):
+def run_cgm_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
     set_seed()
-    return _run_cgm('cgm_transformer', CGMHistTransformerModel(), d)
+    model = CGMHistTransformerModel(**(model_kwargs or {}))
+    train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
+        d, (d['train_X'],), d['train_y'], stop_ratio, stop_kwargs)
+    return _run_cgm('cgm_transformer', model, d, train_inputs, train_target,
+                    fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs})
 
 
 # ====================================================================== curve models: food only
@@ -217,12 +269,17 @@ def run_food_boost(d):
     return _run_food_flat('food_boost', GradientBoostingModel(), d)
 
 
-def run_food_transformer(d):
-    set_seed() 
-    model = MealTransformerModel(n_features=d['train_tok'].shape[-1])
+def run_food_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
+    set_seed()
+    model = MealTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
+    train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
+        d, (d['train_tok'], d['train_mask']), d['train_dy'], stop_ratio, stop_kwargs)
     return _run_food(model=model, name='food_transformer', d=d,
-                     train_inputs=(d['train_tok'], d['train_mask']),
-                     validation_inputs=(d['validation_tok'], d['validation_mask']))
+                     train_inputs=train_inputs,
+                     validation_inputs=(d['validation_tok'], d['validation_mask']),
+                     fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs},
+                     train_target=train_target)
 
 
 # ====================================================================== direct iAUC models
@@ -250,14 +307,22 @@ def run_food_iauc_boost(d):
 
 # ======================================================================== combined CGM, Food model
 
-def run_combined_transformer(d):
+def run_combined_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
+    """stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
     set_seed()
-    model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1])
+    model = CombinedTransformerModel(n_features=d['train_tok'].shape[-1], **(model_kwargs or {}))
+    train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
+        d, (d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']), d['train_dy'],
+        stop_ratio, stop_kwargs)
+    fit_kwargs = {**(fit_kwargs or {}), **stop_fit_kwargs}
+
     return _run_food(
         'combined_transformer', model, d,
-        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        train_inputs=train_inputs,
         validation_inputs=(d['validation_X'], d['validation_tok'],
                            d['validation_mask'], d['validation_gap']),
+        fit_kwargs=fit_kwargs,
+        train_target=train_target,
     )
 
 
@@ -303,12 +368,62 @@ def run_combined_iauc_boost(d):
                      _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
 
 
+def run_combined_iauc_transformer(d):
+    set_seed()
+    model = CombinedIAUCTransformerModel(n_features=d['train_tok'].shape[-1])
+    return _run_iauc(
+        'combined_iauc_transformer', model, d,
+        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        validation_inputs=(d['validation_X'], d['validation_tok'],
+                           d['validation_mask'], d['validation_gap']),
+        log_target=True,
+    )
+
+
+# ====================================================================== saving
+
+RESULTS_DIR = "results"
+
+
+def _git_tag():
+    """Short commit hash, with '-dirty' if tracked files have uncommitted changes."""
+    def git(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+    commit = git("rev-parse", "--short", "HEAD") or "nogit"
+    return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
+
+
+def save_predictions(curves, iaucs, d):
+    """
+    Save validation predictions and ground truth to results/ so they can be plotted
+    without retraining. results/ is git-ignored: the arrays are participant-level data.
+
+    Keys: 'curve__<model>' (n, 8) mmol/L, 'iauc__<model>' (n,) mmol*h/L, plus the
+    validation targets, baseline, observed iAUC, participant ids and meal-in-target flag.
+    """
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    path = os.path.join(RESULTS_DIR, f"predictions_{_git_tag()}_{time.strftime('%Y%m%d-%H%M%S')}.npz")
+    arrays = {f"curve__{name}": np.asarray(pred) for name, pred in curves.items()}
+    arrays.update({f"iauc__{name}": np.asarray(pred) for name, pred in iaucs.items()})
+    np.savez(
+        path, **arrays,
+        validation_y=d['validation_y'],
+        validation_baseline=d['validation_baseline'],
+        validation_iauc=d['validation_iauc'],
+        validation_pids=np.asarray(d['validation_pids']).astype(str),
+        validation_meal_in_target=d['validation_meal_in_target'],
+    )
+    print(f"predictions saved to {path}")
+    return path
+
+
 # ====================================================================== main
 
 def main():
     d = prepare_data()
 
-    # Comment out the models you don't want to run
+    # Comment out (with #) the models you don't want to run.
+    # Not with a """ string: Python glues it to the next key and renames that model.
     curves = {
         'persistence': run_persistence(d),
         'cgm_ridge': run_cgm_ridge(d),
@@ -324,17 +439,23 @@ def main():
 
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
-        'combined_transformer': run_combined_transformer(d),
+        #'combined_transformer': run_combined_transformer(d),
         'combined_mlp': run_combined_mlp(d),
     }
 
-    run_iauc_mean(d)
-    run_cgm_iauc_ridge(d)
-    run_cgm_iauc_boost(d)
-    run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)
-    run_combined_iauc_ridge(d)
-    run_combined_iauc_boost(d)
+    # Direct iAUC models: one number per meal (mmol*h/L)
+    iaucs = {
+        # 'iauc_mean': run_iauc_mean(d),
+        # 'cgm_iauc_ridge': run_cgm_iauc_ridge(d),
+        # 'cgm_iauc_boost': run_cgm_iauc_boost(d),
+        # 'food_iauc_ridge': run_food_iauc_ridge(d),
+        # 'food_iauc_boost': run_food_iauc_boost(d),
+        'combined_iauc_ridge': run_combined_iauc_ridge(d),
+        'combined_iauc_boost': run_combined_iauc_boost(d),
+        'combined_iauc_transformer': run_combined_iauc_transformer(d),
+    }
+
+    save_predictions(curves, iaucs, d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")

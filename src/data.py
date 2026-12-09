@@ -319,6 +319,30 @@ def meal_participants(food_windows, meal_ids):
     return np.array([food_windows[m]['participant_id'] for m in meal_ids])
 
 
+def stop_mask(pids, ratio, seed=42):
+    """
+    Participant-level split of the train meals into a fit part and an early-stopping part.
+
+    A fraction `ratio` of the PARTICIPANTS (not of the meals) is drawn at random; all of
+    their meals go to the stopping part, so no person is on both sides.
+
+    Args:
+        pids (np.ndarray): participant id of each meal, aligned with the train arrays.
+        ratio (float): share of participants in the stopping part, strictly between 0 and 1.
+        seed (int): fixed so that every run (e.g. every Optuna trial) gets the same split.
+
+    Returns:
+        np.ndarray of bool, shape (len(pids),): True = early-stopping meal, False = fit meal.
+    """
+    participants = np.unique(pids)   # sorted, so the draw only depends on the seed
+    n_stop = round(ratio * len(participants))
+    if not 0 < n_stop < len(participants):
+        raise ValueError(f"stop_mask: ratio {ratio} gives {n_stop} of {len(participants)} "
+                         "participants in the stopping part; both parts must be non-empty")
+    stop = np.random.default_rng(seed).choice(participants, size=n_stop, replace=False)
+    return np.isin(pids, stop)
+
+
 def positive_iauc(curve, baseline):
     """
     Positive incremental area under the curve over 0-120 min, in mmol*h/L (slides 2-3).
