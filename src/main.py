@@ -8,9 +8,11 @@ from early_stopping import EarlyStopping
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
-    get_torch_device
+    CombinedIAUCTransformerModel, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
+import os
+import subprocess
 import time
 import torch
 import numpy as np
@@ -81,6 +83,10 @@ def prepare_data(data_dir=DATA_DIR):
     dy_mean, dy_std = train_dy.mean(axis=0), train_dy.std(axis=0)
     iauc_mean, iauc_std = train_iauc.mean(), train_iauc.std()
 
+    # log1p(iAUC) removes most of the right skew (skew 1.77 -> 0.56 on train); zeros stay 0
+    train_log_iauc = np.log1p(train_iauc)
+    log_iauc_mean, log_iauc_std = train_log_iauc.mean(), train_log_iauc.std()
+
     tok_mean, tok_std = extract_token_stats(train_tok, train_mask)
     train_tokn = normalize_tokens(train_tok, train_mask, tok_mean, tok_std)
     validation_tokn = normalize_tokens(validation_tok, validation_mask, tok_mean, tok_std)
@@ -101,6 +107,8 @@ def prepare_data(data_dir=DATA_DIR):
         # Direct iAUC target, as a column so every model gets a 2-D target
         'train_iauc': normalize(train_iauc, iauc_mean, iauc_std)[:, None],
         'iauc_mean': iauc_mean, 'iauc_std': iauc_std,
+        'train_log_iauc': normalize(train_log_iauc, log_iauc_mean, log_iauc_std)[:, None],
+        'log_iauc_mean': log_iauc_mean, 'log_iauc_std': log_iauc_std,
 
         'train_gap': train_gap, 'validation_gap': validation_gap,
 
@@ -205,12 +213,19 @@ def _run_food_flat(name, model, d):
     return _run_food(name, model, d, (_flat_tokens(d['train_tok']),), (_flat_tokens(d['validation_tok']),))
 
 
-def _run_iauc(name, model, d, train_inputs, validation_inputs):
-    """Direct iAUC models: predict positive iAUC as one number (slide 2)."""
-    pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
-    pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
+def _run_iauc(name, model, d, train_inputs, validation_inputs, log_target=False):
+    """Direct iAUC models: predict positive iAUC as one number (slide 2).
+    With log_target, the model is trained on standardised log1p(iAUC) and its predictions
+    are mapped back with expm1, so it is scored in mmol*h/L like every other model."""
+    if log_target:
+        pred = fit_predict(name, model, train_inputs, d['train_log_iauc'], validation_inputs)
+        pred = np.expm1(denormalize(np.asarray(pred).reshape(-1), d['log_iauc_mean'], d['log_iauc_std']))
+    else:
+        pred = fit_predict(name, model, train_inputs, d['train_iauc'], validation_inputs)
+        pred = denormalize(np.asarray(pred).reshape(-1), d['iauc_mean'], d['iauc_std'])
     pred = np.clip(pred, 0, None)   # positive iAUC cannot be negative
-    report_iauc(f"{name} (direct)", pred, d['validation_iauc'], d['validation_pids'])
+    label = "direct, log1p target" if log_target else "direct"
+    report_iauc(f"{name} ({label})", pred, d['validation_iauc'], d['validation_pids'])
     return pred
 
 
@@ -331,35 +346,91 @@ def run_combined_iauc_boost(d):
                      _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
 
 
+def run_combined_iauc_transformer(d):
+    set_seed()
+    model = CombinedIAUCTransformerModel(n_features=d['train_tok'].shape[-1])
+    return _run_iauc(
+        'combined_iauc_transformer', model, d,
+        train_inputs=(d['train_X'], d['train_tok'], d['train_mask'], d['train_gap']),
+        validation_inputs=(d['validation_X'], d['validation_tok'],
+                           d['validation_mask'], d['validation_gap']),
+        log_target=True,
+    )
+
+
+# ====================================================================== saving
+
+RESULTS_DIR = "results"
+
+
+def _git_tag():
+    """Short commit hash, with '-dirty' if tracked files have uncommitted changes."""
+    def git(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+    commit = git("rev-parse", "--short", "HEAD") or "nogit"
+    return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
+
+
+def save_predictions(curves, iaucs, d):
+    """
+    Save validation predictions and ground truth to results/ so they can be plotted
+    without retraining. results/ is git-ignored: the arrays are participant-level data.
+
+    Keys: 'curve__<model>' (n, 8) mmol/L, 'iauc__<model>' (n,) mmol*h/L, plus the
+    validation targets, baseline, observed iAUC, participant ids and meal-in-target flag.
+    """
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    path = os.path.join(RESULTS_DIR, f"predictions_{_git_tag()}_{time.strftime('%Y%m%d-%H%M%S')}.npz")
+    arrays = {f"curve__{name}": np.asarray(pred) for name, pred in curves.items()}
+    arrays.update({f"iauc__{name}": np.asarray(pred) for name, pred in iaucs.items()})
+    np.savez(
+        path, **arrays,
+        validation_y=d['validation_y'],
+        validation_baseline=d['validation_baseline'],
+        validation_iauc=d['validation_iauc'],
+        validation_pids=np.asarray(d['validation_pids']).astype(str),
+        validation_meal_in_target=d['validation_meal_in_target'],
+    )
+    print(f"predictions saved to {path}")
+    return path
+
+
 # ====================================================================== main
 
 def main():
     d = prepare_data()
 
-    # Comment out the models you don't want to run
+    # Comment out (with #) the models you don't want to run.
+    # Not with a """ string: Python glues it to the next key and renames that model.
     curves = {
-        """'persistence': run_persistence(d),
-        'cgm_ridge': run_cgm_ridge(d),
-        'cgm_boost': run_cgm_boost(d),
-        'cgm_transformer': run_cgm_transformer(d),
+        # 'persistence': run_persistence(d),
+        # 'cgm_ridge': run_cgm_ridge(d),
+        # 'cgm_boost': run_cgm_boost(d),
+        # 'cgm_transformer': run_cgm_transformer(d),
 
-        'food_mean': run_food_mean(d),
-        'food_ridge': run_food_ridge(d),
-        'food_boost': run_food_boost(d),
-        'food_transformer': run_food_transformer(d),
-"""
+        # 'food_mean': run_food_mean(d),
+        # 'food_ridge': run_food_ridge(d),
+        # 'food_boost': run_food_boost(d),
+        # 'food_transformer': run_food_transformer(d),
+
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
         #'combined_transformer': run_combined_transformer(d),
     }
 
-    """run_iauc_mean(d)
-    run_cgm_iauc_ridge(d)
-    run_cgm_iauc_boost(d)
-    run_food_iauc_ridge(d)
-    run_food_iauc_boost(d)
-    run_combined_iauc_ridge(d)
-    run_combined_iauc_boost(d)"""
+    # Direct iAUC models: one number per meal (mmol*h/L)
+    iaucs = {
+        # 'iauc_mean': run_iauc_mean(d),
+        # 'cgm_iauc_ridge': run_cgm_iauc_ridge(d),
+        # 'cgm_iauc_boost': run_cgm_iauc_boost(d),
+        # 'food_iauc_ridge': run_food_iauc_ridge(d),
+        # 'food_iauc_boost': run_food_iauc_boost(d),
+        'combined_iauc_ridge': run_combined_iauc_ridge(d),
+        'combined_iauc_boost': run_combined_iauc_boost(d),
+        'combined_iauc_transformer': run_combined_iauc_transformer(d),
+    }
+
+    save_predictions(curves, iaucs, d)
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")

@@ -75,7 +75,7 @@ class GradientBoostingModel:
 class CGMHistTransformerModel(nn.Module):
     """Transformer model that only uses the CGM history to predict the future curves"""
 
-    def __init__(self,d_model=32,num_heads=8, dropout=0.1, hidden_layer = 64):
+    def __init__(self,d_model=64,num_heads=8, dropout=0.1, hidden_layer = 64):
         super().__init__()
         self.d_model = d_model
         self.v_proj = nn.Linear(1,d_model)
@@ -162,7 +162,7 @@ class CGMHistTransformerModel(nn.Module):
 class MealTransformerModel(nn.Module):
     """Transformer model that only uses the meal history to predict the future curves"""
 
-    def __init__(self, n_features, d_model=32,num_heads=8, dropout=0.1, hidden_layer = 64):
+    def __init__(self, n_features, d_model=64,num_heads=8, dropout=0.1, hidden_layer = 64):
         super().__init__()
         self.d_model = d_model
         self.in_proj = nn.Linear(n_features, d_model)   # one token = one meal (nutrients + timing + flag)
@@ -251,8 +251,8 @@ class CombinedTransformerModel(nn.Module):
     """CGM history + meal tokens in ONE sequence: [meal tokens (<= 8), CGM tokens (48)].
     The prediction is read from token 0 (the current meal), which can attend to the whole CGM history."""
 
-    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
-                 hidden_layer=64, n_layers=2):
+    def __init__(self, n_features, d_model=64, num_heads=8, dropout=0.1,
+                 hidden_layer=128, n_layers=3):
         super().__init__()
         # CGM tokens: one glucose value + a learned position in the 48-step grid
         self.cgm_proj = nn.Linear(1, d_model)
@@ -355,6 +355,16 @@ class CombinedTransformerModel(nn.Module):
                         torch.as_tensor(G, dtype=torch.float32, device=device))
         return pred.cpu().numpy()
 
+
+class CombinedIAUCTransformerModel(CombinedTransformerModel):
+    """Direct iAUC variant: same architecture and training loop as CombinedTransformerModel,
+    trained separately, with a head that outputs ONE value (standardised positive iAUC
+    over 0-120 min) instead of the 8-point curve."""
+
+    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
+                 hidden_layer=64, n_layers=2):
+        super().__init__(n_features, d_model, num_heads, dropout, hidden_layer, n_layers)
+        self.head = nn.Linear(d_model, 1)                                  # (b, 1)
 
 
 class _Block(nn.Module):
