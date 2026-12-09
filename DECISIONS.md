@@ -270,7 +270,8 @@ bottom. Entries are never deleted: a replaced decision is marked
 
 ### D-015: The direct-iAUC Transformer trains on log1p(iAUC)
 - Date: 2026-12-06
-- Status: Proposed (for team review)
+- Status: Proposed (for team review); the "ridge and boosting keep the raw target"
+  part is superseded by D-017
 - Commit: pending
 - Decision: `run_combined_iauc_transformer` passes `log_target=True` to `_run_iauc`.
   The model is trained (MSE) on `log1p(iAUC)`, standardised with its own train
@@ -305,6 +306,31 @@ bottom. Entries are never deleted: a replaced decision is marked
   runs (D-015) still had a decreasing train loss at epoch 20, so 10 epochs likely
   under-trains the Transformers relative to ridge/boosting.
 - Evidence: not measured at 10 epochs.
+
+### D-017: Direct-iAUC ridge and boosting also train on log1p(iAUC)
+- Date: 2026-12-09
+- Status: Proposed (for team review)
+- Commit: pending (branch `feat/log1p-iauc-ridge-boost`)
+- Decision: `run_combined_iauc_ridge` and `run_combined_iauc_boost` pass
+  `log_target=True` to `_run_iauc`, like the direct-iAUC Transformer (D-015). All three
+  direct-iAUC models now share the target scale; they differ only in the model.
+- Why: removes the D-015 caveat that the Transformer differed from ridge/boosting in
+  both model and target scale. Context: iAUC computed from the predicted curve
+  (`positive_iauc` on the curve models) had a lower MAE than the raw-target direct
+  ridge/boosting, but the same RMSE. Explanation: MAE is minimised by the median, which
+  for the right-skewed iAUC sits well below the mean (validation 0.692 vs 1.079); the
+  curve-derived and log1p predictions are lower, so they gain on MAE without being more
+  accurate in RMSE. The switch is a target-scale choice that favours the reported
+  metric (MAE), not a gain in information.
+- Evidence: Cohort B validation, 6,230 meals / 85 participants, flat combined
+  features, run on 0402fcf + this change. MAE pooled (participant-balanced), raw vs
+  log1p:
+  ridge 0.679 [0.650, 0.712] (0.698) vs 0.635 [0.601, 0.674] (0.654);
+  boosting 0.629 [0.597, 0.664] (0.648) vs 0.601 [0.566, 0.638] (0.618).
+  Bias pooled: ridge +0.069 vs -0.132, boosting +0.029 vs -0.130 (log1p biased low,
+  as expected from `expm1` of a log-space mean). RMSE (meal-pooled, no CI): ridge
+  0.940 vs 0.943, boosting 0.898 vs 0.904, i.e. slightly worse with log1p. Intervals
+  overlap and no paired test was run.
 
 ---
 

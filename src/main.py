@@ -338,12 +338,14 @@ def run_combined_boost(d):
 
 def run_combined_iauc_ridge(d):
     return _run_iauc('combined_iauc_ridge', RidgeRegressionModel(), d,
-                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'),
+                     log_target=True)
 
 
 def run_combined_iauc_boost(d):
     return _run_iauc('combined_iauc_boost', GradientBoostingModel(), d,
-                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'),
+                     log_target=True)
 
 
 def run_combined_iauc_transformer(d):
