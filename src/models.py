@@ -115,8 +115,11 @@ class CGMHistTransformerModel(nn.Module):
         per_token = self.readout(tokens).squeeze(-1)           # (batch, 48)
         return self.horizon_head(per_token)                     # (batch, 8)
 
-    def fit(self, X, y, lr=1e-3, epochs=10, batch_size=256):
+    def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256, val=None, early_stopping=None):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
+        # Optional early stopping: val = (X, y), see CombinedTransformerModel.fit
+        if (val is None) != (early_stopping is None):
+            raise ValueError("fit: val and early_stopping must be given together")
         device = get_torch_device()
         self.to(device)
         X = torch.as_tensor(X, dtype=torch.float32, device=device)
@@ -124,11 +127,11 @@ class CGMHistTransformerModel(nn.Module):
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
-        self.train()
         start_time = time.perf_counter()
 
         print(f"Start training")
         for e in range(epochs):
+            self.train()   # every epoch: predict() below switches to eval mode
             order = torch.randperm(len(X), device=device)
             for start in range(0, len(X), batch_size):
                 idx = order[start:start + batch_size]
@@ -138,7 +141,15 @@ class CGMHistTransformerModel(nn.Module):
                 optimizer.step()
 
             print(f"finished epoch {e} at {(time.perf_counter() - start_time) * 1000:.3f} ms")
-            
+
+            if early_stopping is not None:
+                val_mse = float(((self.predict(*val[:1]) - val[1]) ** 2).mean())
+                print(f"epoch {e}: validation MSE {val_mse:.4f}")
+                if early_stopping.step(e, val_mse, self):
+                    break
+
+        if early_stopping is not None:
+            early_stopping.restore(self)
         return self
 
     def predict(self, X):
@@ -187,8 +198,11 @@ class MealTransformerModel(nn.Module):
         current = self.norm_out(tokens[:, 0])           # (batch, d_model)
         return self.head(current)                       # (batch, 8)
 
-    def fit(self, X, M, y, lr=1e-3, epochs=10, batch_size=256):
+    def fit(self, X, M, y, lr=1e-3, epochs=20, batch_size=256, val=None, early_stopping=None):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
+        # Optional early stopping: val = (X, M, y), see CombinedTransformerModel.fit
+        if (val is None) != (early_stopping is None):
+            raise ValueError("fit: val and early_stopping must be given together")
         device = get_torch_device()
         self.to(device)
         X = torch.as_tensor(X, dtype=torch.float32, device=device)
@@ -197,11 +211,11 @@ class MealTransformerModel(nn.Module):
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
-        self.train()
         start_time = time.perf_counter()
 
         print(f"Start training")
         for e in range(epochs):
+            self.train()   # every epoch: predict() below switches to eval mode
             order = torch.randperm(len(X), device=device)
             total = torch.zeros((), device=device)
             for start in range(0, len(X), batch_size):
@@ -214,7 +228,15 @@ class MealTransformerModel(nn.Module):
 
             print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
                   f"({time.perf_counter() - start_time:.1f} s)")
-            
+
+            if early_stopping is not None:
+                val_mse = float(((self.predict(*val[:2]) - val[2]) ** 2).mean())
+                print(f"epoch {e}: validation MSE {val_mse:.4f}")
+                if early_stopping.step(e, val_mse, self):
+                    break
+
+        if early_stopping is not None:
+            early_stopping.restore(self)
         return self
 
     def predict(self, X, M):
@@ -278,9 +300,13 @@ class CombinedTransformerModel(nn.Module):
         # Read out from token 0 (the current meal), which is never masked
         return self.head(self.norm_out(x[:, 0]))                           # (b, 8)
 
-    def fit(self, X, T, M, G, y, lr=2e-3, epochs=10, batch_size=512):
+    def fit(self, X, T, M, G, y, lr=1e-3, epochs=20, batch_size=256, val=None, early_stopping=None):
         # X: CGM history, T: meal tokens, M: pad mask, G: anchor gap, y: normalised target
         # Loss is MSE as a placeholder, same as the other Transformers
+        # Optional early stopping: val = (X, T, M, G, y) arrays, y in the same space as the train y,
+        # early_stopping = a NEW EarlyStopping; the weights of its best epoch are restored at the end
+        if (val is None) != (early_stopping is None):
+            raise ValueError("fit: val and early_stopping must be given together")
         device = get_torch_device()
         self.to(device)
         X = torch.as_tensor(X, dtype=torch.float32, device=device)
@@ -291,11 +317,11 @@ class CombinedTransformerModel(nn.Module):
         optimizer = torch.optim.Adam(self.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
 
-        self.train()
         start_time = time.perf_counter()
 
         print("Start training")
         for e in range(epochs):
+            self.train()   # every epoch: predict() below switches to eval mode
             order = torch.randperm(len(X), device=device)
             total = torch.zeros((), device=device)
             for start in range(0, len(X), batch_size):
@@ -309,6 +335,14 @@ class CombinedTransformerModel(nn.Module):
             print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
                   f"({time.perf_counter() - start_time:.1f} s)")
 
+            if early_stopping is not None:
+                val_mse = float(((self.predict(*val[:4]) - val[4]) ** 2).mean())
+                print(f"epoch {e}: validation MSE {val_mse:.4f}")
+                if early_stopping.step(e, val_mse, self):
+                    break
+
+        if early_stopping is not None:
+            early_stopping.restore(self)
         return self
 
     def predict(self, X, T, M, G):
@@ -351,3 +385,136 @@ class _Block(nn.Module):
         h = self.norm_1(x)
         x = x + self.mha(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)[0]
         return x + self.mlp(self.norm_2(x))
+
+
+class CombinedTransformerImproveModel(nn.Module):
+    """CGM history + meal tokens in ONE sequence: [meal tokens (<= 8), CGM tokens (48)].
+    The prediction is read from token 0 (the current meal), which can attend to the whole CGM history."""
+
+    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
+                 hidden_layer=64, n_layers=2, head_type='linear'):
+        super().__init__()
+        # CGM tokens: one glucose value + a learned position in the 48-step grid
+        self.cgm_proj = nn.Linear(1, d_model)
+        self.cgm_pos = nn.Embedding(NB_SAMPLES, d_model)
+
+        # Meal tokens: nutrients + timing + current-meal flag
+        self.meal_proj = nn.Linear(n_features, d_model)
+
+        # Anchor -> meal gap, added to every meal token
+        self.gap_proj = nn.Linear(1, d_model)
+
+        # Modality embedding: 0 = meal token, 1 = CGM token
+        self.modality = nn.Embedding(2, d_model)
+
+        self.blocks = nn.ModuleList(
+            [_Block(d_model, num_heads, dropout, hidden_layer) for _ in range(n_layers)])
+        self.norm_out = nn.LayerNorm(d_model)
+        self.head = _Head(d_model, hidden_layer, dropout, head_type)
+
+    def forward(self, glucose, tokens, pad_mask, gap):
+        # glucose: (b, 48) normalised history
+        # tokens:  (b, MAX_MEALS, F) normalised meal tokens
+        # pad_mask: (b, MAX_MEALS), True = padding
+        # gap: (b,) anchor -> meal gap in [0, 1]
+        b = glucose.shape[0]
+        device = glucose.device
+
+        positions = torch.arange(NB_SAMPLES, device=device)
+        cgm_modality = self.modality(torch.ones(1, dtype=torch.long, device=device))
+        meal_modality = self.modality(torch.zeros(1, dtype=torch.long, device=device))
+
+        cgm_tokens = self.cgm_proj(glucose.unsqueeze(-1)) + self.cgm_pos(positions) + cgm_modality
+        meal_tokens = self.meal_proj(tokens) + self.gap_proj(gap.view(b, 1, 1)) + meal_modality
+
+        # Meal tokens first
+        x = torch.cat([meal_tokens, cgm_tokens], dim=1)
+
+        # CGM tokens are never padding
+        cgm_mask = torch.zeros(b, NB_SAMPLES, dtype=torch.bool, device=device)
+        mask = torch.cat([pad_mask, cgm_mask], dim=1)
+
+        for block in self.blocks:
+            x = block(x, key_padding_mask=mask)
+
+        # Read out from token 0 (the current meal), which is never masked
+        return self.head(self.norm_out(x[:, 0]))                           # (b, 8)
+
+    def fit(self, X, T, M, G, y, lr=1e-3, epochs=20, batch_size=256, val=None, early_stopping=None):
+        # X: CGM history, T: meal tokens, M: pad mask, G: anchor gap, y: normalised target
+        # Loss is MSE as a placeholder, same as the other Transformers
+        # Optional early stopping: val = (X, T, M, G, y) arrays, y in the same space as the train y,
+        # early_stopping = a NEW EarlyStopping; the weights of its best epoch are restored at the end
+        if (val is None) != (early_stopping is None):
+            raise ValueError("fit: val and early_stopping must be given together")
+        device = get_torch_device()
+        self.to(device)
+        X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        T = torch.as_tensor(T, dtype=torch.float32, device=device)
+        M = torch.as_tensor(M, dtype=torch.bool, device=device)
+        G = torch.as_tensor(G, dtype=torch.float32, device=device)
+        y = torch.as_tensor(y, dtype=torch.float32, device=device)
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+        loss_fn = nn.MSELoss()
+
+        start_time = time.perf_counter()
+
+        print("Start training")
+        for e in range(epochs):
+            self.train()   # every epoch: predict() below switches to eval mode
+            order = torch.randperm(len(X), device=device)
+            total = torch.zeros((), device=device)
+            for start in range(0, len(X), batch_size):
+                idx = order[start:start + batch_size]
+                optimizer.zero_grad()
+                loss = loss_fn(self(X[idx], T[idx], M[idx], G[idx]), y[idx])
+                loss.backward()
+                optimizer.step()
+                total += loss.detach() * len(idx)
+
+            print(f"epoch {e}: train MSE {total.item() / len(X):.4f} "
+                    f"({time.perf_counter() - start_time:.1f} s)")
+
+            if early_stopping is not None:
+                val_mse = float(((self.predict(*val[:4]) - val[4]) ** 2).mean())
+                print(f"epoch {e}: validation MSE {val_mse:.4f}")
+                if early_stopping.step(e, val_mse, self):
+                    break
+
+        if early_stopping is not None:
+            early_stopping.restore(self)
+        return self
+
+    def predict(self, X, T, M, G):
+        self.eval()
+        device = next(self.parameters()).device
+        with torch.no_grad():
+            pred = self(torch.as_tensor(X, dtype=torch.float32, device=device),
+                        torch.as_tensor(T, dtype=torch.float32, device=device),
+                        torch.as_tensor(M, dtype=torch.bool, device=device),
+                        torch.as_tensor(G, dtype=torch.float32, device=device))
+        return pred.cpu().numpy()
+
+
+class _Head(nn.Module):
+    """Couche de sortie vers les horizons.
+    'linear'     : un seul Linear (comportement actuel)
+    'mlp'        : Linear -> GELU -> Dropout -> Linear
+    'cumulative' : même MLP, mais ses sorties sont des incréments entre horizons,
+                   cumulés par une somme (courbe plus régulière)"""
+
+    def __init__(self, d_in, hidden_layer, dropout, head_type='linear', n_out=N_HORIZONS):
+        super().__init__()
+        if head_type not in ('linear', 'mlp', 'cumulative'):
+            raise ValueError(f"head_type must be 'linear', 'mlp' or 'cumulative', got {head_type!r}")
+        self.cumulative = head_type == 'cumulative'
+        if head_type == 'linear':
+            self.net = nn.Linear(d_in, n_out)
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(d_in, hidden_layer), nn.GELU(), nn.Dropout(dropout),
+                nn.Linear(hidden_layer, n_out))
+
+    def forward(self, x):
+        out = self.net(x)
+        return torch.cumsum(out, dim=-1) if self.cumulative else out
