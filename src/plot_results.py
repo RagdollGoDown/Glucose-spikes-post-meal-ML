@@ -20,8 +20,10 @@ import numpy as np
 HORIZONS = [15, 30, 45, 60, 75, 90, 105, 120]
 
 # Colours follow the INPUT SET in every figure (fixed order, never by rank)
-INPUT_COLOURS = {'cgm': '#257de0', 'food': '#f47230', 'combined': '#00b894'}
-INPUT_LABELS = {'cgm': 'CGM only', 'food': 'Food only', 'combined': 'CGM + food'}
+INPUT_COLOURS = {'cgm': '#257de0', 'food': '#f47230', 'combined': '#00b894', 'combined_meta': '#7e57c2'}
+INPUT_LABELS = {'cgm': 'CGM only', 'food': 'Food only', 'combined': 'CGM + food',
+                'combined_meta': 'CGM + food + metadata'}
+INPUTS = ['cgm', 'food', 'combined', 'combined_meta']
 NEUTRAL = '#9c9c9c'          # baselines (persistence, train loss)
 TEXT, TEXT_2, GRID = '#191919', '#666666', '#e6e6e6'
 
@@ -127,7 +129,7 @@ FAMILY_LABELS = {'ridge': 'Ridge', 'boost': 'Boosting', 'mlp': 'MLP', 'transform
 def fig_by_horizon(models, out, metric='rmse', family='transformer'):
     """Error per horizon for one model type (e.g. MLP): CGM only, food only, CGM + food, vs persistence."""
     series = [('persistence', 'Persistence (no change)', NEUTRAL, '--')] + [
-        (f'{inp}_{family}', INPUT_LABELS[inp], INPUT_COLOURS[inp], '-') for inp in ['cgm', 'food', 'combined']]
+        (f'{inp}_{family}', INPUT_LABELS[inp], INPUT_COLOURS[inp], '-') for inp in INPUTS]
     if not any(key in models for key, *_ in series[1:]):
         return
     fig, ax = plt.subplots(figsize=(8, 4.6))
@@ -175,10 +177,10 @@ def fig_combined_by_family(models, out, metric='rmse'):
 def fig_mean_rmse(models, out, metric='rmse'):
     """Mean error with 95% participant-bootstrap CI: model family x input set."""
     families = [('ridge', 'Ridge'), ('boost', 'Boosting'), ('mlp', 'MLP'), ('transformer', 'Transformer')]
-    inputs = ['cgm', 'food', 'combined']
-    # Only show the model types present in the logs (e.g. no MLP group for older runs)
+    # Only show the input sets and model types present in the logs
+    inputs = [i for i in INPUTS if any(f'{i}_{f}' in models for f, _ in families)]
     families = [(f, lab) for f, lab in families if any(f'{i}_{f}' in models for i in inputs)]
-    width = 0.26
+    width = 0.8 / len(inputs)
     fig, ax = plt.subplots(figsize=(2.4 * len(families) + 1, 4.6))
     x = np.arange(len(families))
     any_missing_ci = False
@@ -188,14 +190,15 @@ def fig_mean_rmse(models, out, metric='rmse'):
             if key not in models or 'rmse' not in models[key]:
                 continue
             v, lo, hi = _mean_with_ci(models[key], metric)
-            xpos = x[j] + (i - 1) * (width + 0.02)
+            xpos = x[j] + (i - (len(inputs) - 1) / 2) * width
             ax.bar(xpos, v, width, color=INPUT_COLOURS[inp], edgecolor='white', linewidth=2)
             if lo is None:
                 any_missing_ci, top = True, v
             else:
                 ax.errorbar(xpos, v, yerr=[[v - lo], [hi - v]], fmt='none', ecolor=TEXT, elinewidth=1.2, capsize=3)
                 top = hi
-            ax.text(xpos, top + 0.015, f'{v:.3f}', ha='center', va='bottom', fontsize=8.5, color=TEXT)
+            ax.text(xpos, top + 0.015, f'{v:.3f}', ha='center', va='bottom',
+                    fontsize=8.5 if len(inputs) <= 3 else 7.5, color=TEXT)
     if 'persistence' in models:
         p = _mean_with_ci(models['persistence'], metric)[0]
         ax.axhline(p, color=NEUTRAL, ls='--', lw=1.5)
@@ -206,13 +209,18 @@ def fig_mean_rmse(models, out, metric='rmse'):
     ci_note = '95% CI over participants' if not any_missing_ci else 'intervals need a rerun with MSE logging'
     ax.set_title(f'Mean {metric.upper()} by model and input ({ci_note})', loc='left', fontsize=12)
     ax.legend(handles=[Patch(color=INPUT_COLOURS[i], label=INPUT_LABELS[i]) for i in inputs],
-              loc='upper left', ncol=3, fontsize=9)
+              loc='upper left', ncol=len(inputs), fontsize=9)
     _save(fig, out, f'2_mean_{metric}_by_model.png')
 
 
 def fig_paired(pairs, out, metric='rmse'):
     """Forest plot of paired differences (a - b) with 95% CI."""
-    order = [('combined_transformer', 'combined_boost'),
+    order = [('combined_meta_transformer', 'combined_transformer'),
+             ('combined_meta_boost', 'combined_boost'),
+             ('combined_meta_mlp', 'combined_mlp'),
+             ('combined_meta_ridge', 'combined_ridge'),
+             ('combined_meta_transformer', 'combined_meta_boost'),
+             ('combined_transformer', 'combined_boost'),
              ('combined_transformer', 'cgm_transformer'),
              ('combined_transformer', 'food_transformer'),
              ('combined_transformer', 'combined_mlp'),
@@ -229,7 +237,8 @@ def fig_paired(pairs, out, metric='rmse'):
     if not rows:
         print(f'paired comparisons ({metric.upper()}): none in the logs, rerun main.py with the updated evaluate.py')
         return
-    pretty = lambda s: s.replace('_', ' ').replace('cgm', 'CGM').replace('boost', 'boosting').replace('mlp', 'MLP')
+    pretty = lambda s: (s.replace('combined_meta', 'combined+meta').replace('_', ' ')
+                        .replace('cgm', 'CGM').replace('boost', 'boosting').replace('mlp', 'MLP'))
     fig, ax = plt.subplots(figsize=(8, 0.5 * len(rows) + 1.4))
     for i, (a, b, d, lo, hi) in enumerate(rows):
         y = len(rows) - 1 - i
