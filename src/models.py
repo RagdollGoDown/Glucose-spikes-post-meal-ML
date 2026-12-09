@@ -115,7 +115,7 @@ class CGMHistTransformerModel(nn.Module):
         per_token = self.readout(tokens).squeeze(-1)           # (batch, 48)
         return self.horizon_head(per_token)                     # (batch, 8)
 
-    def fit(self, X, y, lr=1e-3, epochs=20, batch_size=256):
+    def fit(self, X, y, lr=1e-3, epochs=10, batch_size=256):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
         device = get_torch_device()
         self.to(device)
@@ -187,7 +187,7 @@ class MealTransformerModel(nn.Module):
         current = self.norm_out(tokens[:, 0])           # (batch, d_model)
         return self.head(current)                       # (batch, 8)
 
-    def fit(self, X, M, y, lr=1e-3, epochs=20, batch_size=256):
+    def fit(self, X, M, y, lr=1e-3, epochs=10, batch_size=256):
         # Loss is MSE as a placeholder, not yet validated (see decision log)
         device = get_torch_device()
         self.to(device)
@@ -278,7 +278,7 @@ class CombinedTransformerModel(nn.Module):
         # Read out from token 0 (the current meal), which is never masked
         return self.head(self.norm_out(x[:, 0]))                           # (b, 8)
 
-    def fit(self, X, T, M, G, y, lr=2e-3, epochs=20, batch_size=512):
+    def fit(self, X, T, M, G, y, lr=2e-3, epochs=10, batch_size=512):
         # X: CGM history, T: meal tokens, M: pad mask, G: anchor gap, y: normalised target
         # Loss is MSE as a placeholder, same as the other Transformers
         device = get_torch_device()
@@ -321,6 +321,16 @@ class CombinedTransformerModel(nn.Module):
                         torch.as_tensor(G, dtype=torch.float32, device=device))
         return pred.cpu().numpy()
 
+
+class CombinedIAUCTransformerModel(CombinedTransformerModel):
+    """Direct iAUC variant: same architecture and training loop as CombinedTransformerModel,
+    trained separately, with a head that outputs ONE value (standardised positive iAUC
+    over 0-120 min) instead of the 8-point curve."""
+
+    def __init__(self, n_features, d_model=32, num_heads=8, dropout=0.1,
+                 hidden_layer=64, n_layers=2):
+        super().__init__(n_features, d_model, num_heads, dropout, hidden_layer, n_layers)
+        self.head = nn.Linear(d_model, 1)                                  # (b, 1)
 
 
 class _Block(nn.Module):
