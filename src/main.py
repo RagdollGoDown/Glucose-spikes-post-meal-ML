@@ -439,7 +439,7 @@ def main():
 
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
-        #'combined_transformer': run_combined_transformer(d),
+        'combined_transformer': run_combined_transformer(d),
         'combined_mlp': run_combined_mlp(d),
     }
 
