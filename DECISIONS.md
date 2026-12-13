@@ -203,6 +203,7 @@ bottom. Entries are never deleted: a replaced decision is marked
 - Evidence: not measured. The difference between the two sets of statistics has not
   been computed.
 
+<<<<<<< HEAD
 ### D-012: Optional early stopping for the combined Transformer
 - Date: 2026-12-05
 - Status: Superseded by D-013 (was: Proposed; the code was removed before review)
@@ -305,6 +306,29 @@ bottom. Entries are never deleted: a replaced decision is marked
   runs (D-015) still had a decreasing train loss at epoch 20, so 10 epochs likely
   under-trains the Transformers relative to ridge/boosting.
 - Evidence: not measured at 10 epochs.
+=======
+### D-017: Seed argument for the Transformer runners; tuning averages 2 seeds
+- Date: 2026-12-06
+- Status: Proposed (for team review). Amends D-013 (early stopping on a train
+  hold-out), whose entry is not yet committed (in a stash on `tune-params`).
+- Commit: pending (branch `tune-params`)
+- Decision: `set_seed`, `fit_predict`, `_run_cgm`, `_run_food` and the three
+  Transformer runners take `seed=SEED`. The seed sets initialisation and batch order
+  only: the early-stopping hold-out (`_early_stopping_split`) always uses the fixed
+  `SEED`, so every trial and seed stops on the same participants. In
+  `parameter_tuning.ipynb`, each Optuna trial trains the combined Transformer with seeds
+  42 and 43 and returns the mean validation RMSE (50 trials).
+- Why: in the first Optuna study (100 trials, one seed), near-identical configurations
+  differed by up to about 0.008 mmol/L mean RMSE (best trial 0.7424; trials 68, 93, 94,
+  96, same architecture and batch size, 0.750-0.753), while the 10 best trials were within
+  0.002. With one seed, the best trial is largely a lucky draw. Averaging seeds reduces
+  that noise; keeping the split fixed means the seed spread measures initialisation only.
+  Defaults are unchanged, so `main()` gives the same results.
+- Caveat: the objective is still Cohort B validation RMSE, so the tuned score is
+  optimistic, and validation was already used to narrow the search space after study 1.
+- Evidence: synthetic data only (1 epoch): same seed gives identical predictions, seed 43
+  differs, default equals seed 42. Seed spread on the real data not measured yet.
+>>>>>>> tune-params
 
 ### D-017: Internal participant-level comparisons for model and input changes
 - Date: 2026-12-09
