@@ -579,8 +579,7 @@ class _Head(nn.Module):
                 nn.Linear(hidden_layer, n_out))
 
     def forward(self, x):
-        out = self.net(x)
-        return torch.cumsum(out, dim=-1) if self.cumulative else out
+        return self.net(x)
 
 class CombinedMetaTransformerModel(CombinedTransformerModel):
     """CombinedTransformerModel + one PERSON token built from the participant metadata.

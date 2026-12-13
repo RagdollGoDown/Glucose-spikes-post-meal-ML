@@ -687,6 +687,36 @@ bottom. Entries are never deleted: a replaced decision is marked
   trade-off in D-031; paired deltas and intervals are included in the notebook.
   The worktree was based on the commit above and was uncommitted.
 
+### D-035: Restore supported Transformer heads after the merge
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: `d070a654d00e04b87dbf3d0c19aec607d73c4294` (fix uncommitted)
+- Decision: keep `_Head` limited to the supported linear and MLP heads, and
+  return the selected head's output directly. Do not retain a cumulative-output
+  path; it was retired in D-032.
+- Why: the merge removed the `self.cumulative` field while leaving a reference
+  to it in `_Head.forward`. That made both supported head types fail at runtime,
+  including the MLP-head comparison.
+- Evidence: before the fix, direct forward calls for both head types raised
+  `AttributeError: '_Head' object has no attribute 'cumulative'`. After the fix,
+  one-epoch fit/predict smoke tests passed for both types with finite `(4, 8)`
+  outputs. A forward smoke test for the merged metadata Transformer also
+  produced finite `(2, 8)` output. No full model retraining was performed after
+  the merge; the fix restores the pre-merge behavior for the supported heads.
+
+### D-036: Keep metadata models opt-in until timing is confirmed
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: `d070a654d00e04b87dbf3d0c19aec607d73c4294` (change uncommitted)
+- Decision: leave the metadata model implementations available, but exclude
+  `combined_meta_*` from the default `src/main.py` run until meal-time
+  availability is confirmed for age, BMI, recorded gender, and smoking.
+- Why: these features are present in the merged metadata pipeline, while their
+  measurement timing/availability remains an open question in O-12. The default
+  prediction task may use only information available at meal time.
+- Evidence: not measured; this gates the experiments and does not change or
+  re-score the existing model comparisons.
+
 ---
 
 ## Open questions
@@ -781,6 +811,13 @@ in them still hold, but references to code may not.
   collection timing is established. Update 2026-12-11: `metadata.csv` contains
   `age_years` (at study start) and `bmi`, but no HbA1c; questionnaire timing and
   anthropometry semantics remain unconfirmed, so these are excluded from D-029.
+  Update 2026-12-13: merge `d070a65` adds `age_years`, `bmi`,
+  `gender_recorded`, and `smoking` to `build_metadata_features` and activates
+  the `combined_meta_*` models in `src/main.py`. Confirm that all four fields
+  are available at meal time before treating these model results as valid for
+  the primary task. Following D-036, these models are disabled in the default
+  run until availability is confirmed; implementations remain available for
+  deliberate future experiments.
 - **O-13: Shorter-history eligibility.** The focused experiment audits how many
   additional Cohort B train meals pass a strict 4-hour/17-sample history check
   and tests 16 recent samples on the current eligible meals. Whether to train

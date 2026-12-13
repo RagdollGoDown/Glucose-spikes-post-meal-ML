@@ -496,10 +496,11 @@ def main():
         'combined_transformer': run_combined_transformer(d, stop_ratio=0.1),
         'combined_mlp': run_combined_mlp(d),
 
-        'combined_meta_ridge': run_combined_meta_ridge(d),
-        'combined_meta_boost': run_combined_meta_boost(d),
-        'combined_meta_mlp': run_combined_meta_mlp(d),
-        'combined_meta_transformer': run_combined_meta_transformer(d, stop_ratio=0.1),
+        # Metadata models are opt-in until meal-time availability is confirmed (O-12).
+        # 'combined_meta_ridge': run_combined_meta_ridge(d),
+        # 'combined_meta_boost': run_combined_meta_boost(d),
+        # 'combined_meta_mlp': run_combined_meta_mlp(d),
+        # 'combined_meta_transformer': run_combined_meta_transformer(d, stop_ratio=0.1),
     }
 
     # Direct iAUC models: one number per meal (mmol*h/L)
