@@ -306,6 +306,387 @@ bottom. Entries are never deleted: a replaced decision is marked
   under-trains the Transformers relative to ridge/boosting.
 - Evidence: not measured at 10 epochs.
 
+### D-017: Internal participant-level comparisons for model and input changes
+- Date: 2026-12-09
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: use `src/model_data_comparison.ipynb` to screen model heads, target
+  scaling, and past-only CGM summary features with grouped cross-validation on
+  Cohort B train. Keep all meals from a participant in one fold; fit scalers on
+  the fold's fitting participants; use a separate participant hold-out inside
+  each outer training fold for Transformer early stopping. Do not tune on Cohort B
+  validation or Cohort C. Evaluate the selected approach on Cohort B validation
+  only after freezing the experiment design.
+- Why: repeated hyperparameter selection on the same validation split can
+  overfit its score and does not establish that a model or feature change
+  generalises to new participants. The experiment compares simple baselines and
+  targeted modifications before attempting a larger search.
+- Evidence: not measured; the notebook is an experiment protocol, not a result.
+
+### D-018: Retain the current Transformer pending a multi-seed ensemble check
+- Date: 2026-12-09
+- Status: Superseded by D-019
+- Commit: pending
+- Decision: do not adopt the tested CGM summary, output-head, or shared-target-scale
+  variants yet. Repeat the current Transformer with three seeds on the same
+  participant-level folds and compare the mean single-seed score with the
+  out-of-fold prediction ensemble.
+- Why: this is the best-performing tested variant; the other changes did not
+  improve its pooled mean RMSE in the initial screen. The initial result used one
+  seed, so it is not sufficient to rule out seed variance or a useful ensemble.
+- Evidence: Cohort B train, 3 participant-level folds, one seed:
+  current Transformer mean pooled RMSE 0.7892 mmol/L and participant-balanced
+  RMSE 0.7667. CGM summaries 0.7925 / 0.7684; cumulative head 0.7930 / 0.7697;
+  MLP head 0.7931 / 0.7705; shared target scale 0.7935 / 0.7700. Each variant
+  was worse than the current Transformer in all three folds. The ensemble result
+  was not measured when this entry was written.
+
+### D-019: Three-seed ensemble improves internal-CV RMSE
+- Date: 2026-12-09
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: retain the current combined Transformer architecture and test the
+  average of three independently seeded models as the leading candidate. Do not
+  yet treat it as the final result: confirm the paired participant-bootstrap
+  interval, then evaluate once on Cohort B validation after freezing the setup.
+- Why: the three-seed out-of-fold ensemble reduced error in each of the three
+  participant-held-out folds, while the tested head and target-scaling variants
+  did not show a consistent improvement.
+- Evidence: Cohort B train, 3 participant-level folds, seeds 42/43/44:
+  mean pooled RMSE was 0.7836 mmol/L for the ensemble versus 0.7925 for the
+  mean single-seed score (difference -0.0088). The fold-wise paired differences
+  were -0.0081, -0.0095, and -0.0090 mmol/L. Participant-balanced RMSE was
+  0.7603 versus 0.7690. The ensemble improved RMSE at all eight horizons.
+  A participant-bootstrap interval has not yet been computed.
+
+### D-020: Bootstrap and extend the ensemble-size comparison
+- Date: 2026-12-09
+- Status: Superseded by D-022
+- Commit: pending
+- Decision: in `src/model_data_comparison.ipynb`, compare the current Transformer
+  using 3 and 5 seeds, test a 3-seed ensemble with the CGM summaries, and report
+  paired participant-bootstrap intervals from out-of-fold predictions. Keep the
+  outer folds and early-stopping participants fixed; do not score Cohort B
+  validation or use Cohort C during this screening.
+- Why: the 3-seed ensemble improved pooled RMSE on all three folds, but its
+  uncertainty and the value of additional seeds or CGM summaries have not been
+  measured. Resampling participants preserves within-participant meal dependence.
+- Evidence: not measured; the follow-up experiment is specified but has not run.
+
+### D-021: Cross-validate the validation-tuned Transformer candidate
+- Date: 2026-12-09
+- Status: Superseded by D-022
+- Commit: pending
+- Decision: add the best parameter set from the 50-trial Cohort B validation
+  sweep as a fixed candidate in `src/model_data_comparison.ipynb`
+  (`lr=0.00113113924`, `dropout=0.1664528267`, 16 heads, hidden size 128,
+  4 layers). Compare its 3-seed out-of-fold ensemble against the current
+  Transformer on the same Cohort B train participant folds. Do not treat the
+  earlier 0.7428 validation score as an unbiased estimate, and do not use
+  Cohort B validation or Cohort C for this screening.
+- Why: the tuned configuration has not been evaluated on the same
+  participant-held-out folds as the current model. This check can show whether
+  its apparent advantage carries to unseen participants under a comparable
+  training protocol; it does not undo the fact that its parameters were
+  selected on the validation split.
+- Evidence: not measured; the comparison has been added but not run.
+
+### D-022: Keep the current ensemble pending a stronger RMSE improvement
+- Date: 2026-12-09
+- Status: Superseded by D-024
+- Commit: pending
+- Decision: keep the current combined Transformer as the reference. The
+  validation-tuned candidate, 5-seed ensemble, and CGM-summary ensemble do not
+  show a statistically clear improvement over the 3-seed current-model ensemble.
+- Why: all candidates were compared on the same Cohort B train participant
+  folds, and participant-bootstrap intervals quantify uncertainty in paired
+  out-of-fold predictions. The tuned candidate is a useful diagnostic but its
+  best parameters were originally selected on Cohort B validation.
+- Evidence: Cohort B train, 3 participant folds, seeds 42/43/44. Current 3-seed
+  ensemble mean RMSE was 0.783644 mmol/L; tuned candidate was 0.782555
+  (paired delta -0.001089, 95% participant-bootstrap CI [-0.002315, 0.000184]).
+  The candidate improved 2/3 fold means and all eight horizon means, but the
+  pooled interval includes zero. Participant-balanced delta was -0.001258
+  (95% CI [-0.002453, 0.000008]). Five versus three seeds had delta +0.000168
+  (95% CI [-0.000407, 0.000748]); CGM summaries versus current had delta
+  -0.000251 (95% CI [-0.001658, 0.001270]). These latter intervals also include
+  zero.
+
+### D-023: Test an RMSE-aligned loss and diagnose later-meal interference
+- Date: 2026-12-09
+- Status: Superseded by D-024
+- Commit: pending
+- Decision: add an optional mean-per-horizon-RMSE training objective to the
+  combined Transformer and compare it with the unchanged MSE objective using
+  grouped folds on Cohort B train. Add a same-architecture CGM-only ablation to
+  measure whether meal tokens help. Also report out-of-fold RMSE for meals with
+  and without a later meal within 120 minutes, using that future-meal flag only
+  for diagnosis and never as an input.
+- Why: the reported metric is mean RMSE in mmol/L, while the current model uses
+  MSE on separately standardised targets. The later meal can affect the target
+  but is unavailable at prediction time; subgroup errors may reveal how much
+  this limits achievable performance at longer horizons.
+- Evidence: not measured; the objective, ablation, and diagnostic have been
+  added but not run.
+
+### D-024: Retain the combined Transformer and current MSE objective
+- Date: 2026-12-09
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: keep the combined food+CGM Transformer with the current MSE
+  objective and three-seed ensemble as the reference. Do not adopt the
+  RMSE-objective variant based on this run. Keep the validation-tuned candidate
+  as an exploratory alternative, not a proven improvement. Treat the
+  later-meal subgroup result as a diagnostic, not as a feature or a replacement
+  for the all-meal metric.
+- Why: removing meal tokens and anchor-gap context substantially worsened
+  out-of-fold predictions, while the RMSE-loss run did not improve on the
+  current model. A later meal is unavailable at prediction time but can affect
+  the 120-minute target.
+- Evidence: Cohort B train, three participant folds. The RMSE-loss ensemble
+  differed from the current three-seed ensemble by +0.000470 mmol/L
+  (95% participant-bootstrap CI [-0.000383, 0.001338]); participant-balanced
+  delta was +0.000289 (95% CI [-0.000539, 0.001148]). The CGM-only ablation,
+  which also removes anchor-gap context, was worse by +0.100529
+  (95% CI [0.095152, 0.105954]); participant-balanced delta was +0.092357
+  (95% CI [0.087238, 0.097609]). For the current model, mean RMSE was
+  0.783608 on meals with no later meal within 120 minutes (26,221 meals) and
+  0.782805 when a later meal was present (23,196 meals), but at +120 min the
+  corresponding RMSEs were 0.743561 and 0.848289. The subgroup comparison is
+  descriptive and does not establish a causal effect.
+
+### D-025: Plot all out-of-fold model comparisons with participant intervals
+- Date: 2026-12-09
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: add a final horizontal comparison plot to
+  `src/model_data_comparison.ipynb` for all baselines and tested Transformer
+  variants. Show mean RMSE over the eight horizons with 95% participant-bootstrap
+  intervals, calculated from out-of-fold predictions on the same Cohort B train
+  meals. Cache baseline predictions as well as Transformer predictions so the
+  plot uses the same resampling method for every model.
+- Why: a single view makes score differences and their uncertainty easier to
+  compare than separate tables; resampling participants preserves within-person
+  meal dependence.
+- Evidence: not measured; the plot is added but needs a full notebook rerun.
+
+### D-026: Focus follow-up experiments on blending, history, and food features
+- Date: 2026-12-09
+- Status: Superseded by D-033
+- Commit: pending
+- Decision: retire the tuned-parameter, alternate-head, alternate-loss,
+  shared-scale, CGM-only, CGM-summary, and five-seed experiments from the next
+  active comparison. Their measured paired differences did not establish
+  improvements: the tuned candidate was -0.001089 mmol/L (95% CI
+  [-0.002315, 0.000184]), RMSE loss was +0.000470 ([-0.000383, 0.001338]),
+  CGM summaries were -0.000251 ([-0.001658, 0.001270]), and five versus three
+  seeds was +0.000168 ([-0.000407, 0.000748]). Keep the three-seed combined
+  Transformer as the reference.
+- Decision: add a focused Cohort B train experiment runner. It selects a
+  Transformer/boosting blend weight from inner participant-grouped OOF
+  predictions on a 0.00-0.50 grid, then scores that weight only on outer
+  held-out participants. It also compares the last 16 CGM samples on the same
+  eligible meals, tests fold-local boosting features (linear carbs, clipped net
+  carbs, sugar-to-carb ratio, portion grams with a missingness flag, and
+  max-128 TF-IDF word/bigram features from the current meal name), reports a
+  participant learning curve, and audits eligibility under a 4-hour
+  (17-sample) history without changing the default history rule.
+- Why: these tests target complementary model errors, whether older CGM history
+  is useful, whether additional training participants may be available, and
+  whether richer meal information helps. The nested blend avoids choosing and
+  scoring its weight on the same OOF participants.
+- Evidence: the new experiments have not been run. The data dictionary does not
+  establish questionnaire timing or food-group encodings; these are excluded
+  until confirmed. Food names and portion amounts use the same meal-time
+  availability assumption already made for annotated nutrients.
+
+### D-027: Test classifier-gated experts for positive iAUC responses
+- Date: 2026-12-09
+- Status: Superseded by D-028
+- Commit: pending
+- Decision: add an experimental two-stage model to the participant-grouped
+  Cohort B train comparison. Define the response class as positive iAUC > 0;
+  fit a logistic classifier and separate ridge curve regressors for positive
+  and zero iAUC examples within each training fold. Blend the two curve
+  predictions using the classifier's predicted positive-response probability.
+  Train the classifier only on features available at meal time and label it
+  using training-fold outcomes. Score every held-out meal, without filtering
+  on its observed iAUC, and include the model in the final all-model plot.
+- Why: about one fifth of observed iAUCs are reported to be zero after negative
+  incremental areas are clipped. The classifier tests whether the positive-iAUC
+  and zero-iAUC curves benefit from separate experts, without using future CGM
+  to decide which held-out meals count. Probability blending avoids an arbitrary
+  hard classification threshold.
+- Evidence: not measured; this experiment has been added but needs a notebook
+  rerun. No result or change in model quality is claimed.
+
+### D-028: Hard classifier selection before positive-iAUC curve regression
+- Date: 2026-12-11
+- Status: Superseded by D-031
+- Commit: pending
+- Decision: replace the probability blend in D-027 with a two-stage model.
+  Train the meal-time logistic classifier on each training fold's positive
+  iAUC labels, then fit the curve ridge regressor only on training meals with
+  positive iAUC. At inference, use a 0.5 classifier threshold: predict the
+  regressed curve for selected meals and a flat baseline curve for meals
+  classified as non-positive. Retain every held-out meal in the overall
+  evaluation and report classifier coverage, precision, recall and ROC AUC.
+- Why: the requested experiment is to restrict the response regressor to
+  typical positive-iAUC cases. A hard threshold implements that selection,
+  while the baseline fallback keeps scoring defined for all meals without
+  looking at their observed future iAUC.
+- Evidence: not measured for this hard-selection variant. The previous soft
+  blend's saved notebook output showed 85.2% positive labels, ROC AUC 0.882,
+  and mean curve RMSE 0.824798 mmol/L; this result does not measure D-028 and
+  is retained only as historical context. The notebook must be rerun before
+  assessing the new variant.
+
+### D-029: Add past-only participant CGM context
+- Date: 2026-12-11
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: test fold-local standardised mean and standard deviation of CGM
+  readings in the 24 hours and 7 days ending at each meal's pre-meal anchor.
+  Add these four features to the current-meal token for ridge, boosting and
+  combined Transformer ablations, and compare them on the same participant-
+  grouped Cohort B train folds and eligible meals as the existing models.
+  Calculate summaries from readings at or before the anchor only. Do not add
+  age/BMI until baseline availability and measurement timing are confirmed;
+  HbA1c is not in the released metadata.
+- Why: longer-term glucose level and variability may provide useful
+  participant context beyond the current 11h45 CGM window. The features use
+  only past CGM rather than future-derived post-meal response labels.
+- Evidence: focused Cohort B train CV, 49,417 meals / 684 participants, 3
+  participant-grouped folds, seeds 42/43/44. The current Transformer scored
+  0.783824 mmol/L mean RMSE; adding the history summaries scored 0.759654.
+  Paired difference (history minus current) was -0.024171 mmol/L
+  (95% participant-bootstrap CI [-0.028828, -0.019905]); all eight horizon
+  RMSEs improved. Ridge and boosting feature ablations are in the notebook
+  but have not yet been measured. The full notebook should be rerun to
+  regenerate its comparison table and plot.
+
+### D-030: Test participant-relative glucose context
+- Date: 2026-12-11
+- Status: Rejected (for team review)
+- Commit: pending
+- Decision: do not adopt the two tested context contrasts in the 24h/7d
+  CGM-history Transformer: pre-meal glucose minus the participant's 7-day
+  CGM mean, and 24h CGM standard deviation minus 7-day CGM standard deviation.
+  Keep the comparison in the notebook as a measured ablation.
+- Why: absolute history averages and variability improved the current
+  Transformer in the focused screen; relative features may make deviations
+  from a participant's own recent baseline easier to learn.
+- Evidence: paired Cohort B train comparison on the same 49,417 meals and 684
+  participants, using 3 participant-grouped folds and seeds 42/43/44. The
+  four-feature history Transformer scored 0.759654 mmol/L mean RMSE; adding
+  both contrasts scored 0.762416. The paired change was +0.002763 mmol/L
+  (95% participant-bootstrap CI [+0.000944, +0.004351]); all eight horizons
+  worsened. These contrasts were therefore not retained as an adopted
+  improvement.
+
+### D-031: Compare Transformer training on positive-iAUC meals only
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: remove classifier-based inference selection. For the primary
+  all-meal prediction task, retain training on all examples with past-CGM
+  history; positive-iAUC-only training is not a replacement because its
+  all-meal RMSE is worse. For the requested conditional positive-iAUC analysis,
+  choose the history Transformer trained only on positive-iAUC examples. It
+  still predicts every held-out example; positive-iAUC-only test RMSE is a
+  secondary conditional score, never a filter for the primary all-meal score.
+- Why: the research question is whether removing non-positive-iAUC training
+  examples improves curve prediction, not whether a classifier can identify
+  positive meals at inference. The held-out labels must not determine which
+  examples receive predictions or enter the primary score.
+- Evidence: paired Cohort B train comparison on 49,417 meals and 684
+  participants (42,126, or 85.2%, had positive iAUC), using 3 participant-
+  grouped folds and seeds 42/43/44. All-meal RMSE was 0.783824 for the current
+  Transformer and 0.820407 when trained only on positive-iAUC meals (paired
+  delta +0.036583, 95% participant-bootstrap CI [+0.033006, +0.039899]).
+  For the history Transformer, all-meal RMSE was 0.759654 versus 0.792584
+  after positive-only training (delta +0.032930, 95% CI [+0.029665, +0.036309]).
+  On positive-iAUC held-out meals only, positive-only training did improve
+  RMSE: 0.785469 versus 0.796530 for the current Transformer (delta -0.011061,
+  95% CI [-0.014018, -0.008450]), and 0.761412 versus 0.771541 for the history
+  Transformer (delta -0.010128, 95% CI [-0.012164, -0.008197]). Thus it helps
+  the conditional positive-response task but harms the all-meal task. Saved
+  notebook outputs were cleared after changing the experiment list; rerun the
+  notebook to regenerate the complete comparison plot and diagnostics.
+
+### D-032: Retire four Transformer ablations from the active comparison
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: remove the participant-relative context variant, RMSE-aligned loss,
+  cumulative output head, and shared target-scale variant from the active
+  notebook experiment list and final plot. Keep their historical results in
+  earlier decision entries; retain the linear and MLP heads and per-horizon
+  target scaling used by the remaining experiments.
+- Why: these variants did not establish a better result than the retained
+  Transformer and the user requested a smaller, focused comparison. Removing
+  them also removes their now-unused experiment-specific code paths.
+- Evidence: no new model training was done for this cleanup. Existing
+  comparisons are documented in D-022, D-024, D-026, and D-030. Notebook
+  outputs were cleared so the removed variants are not shown in stale tables
+  or plots; rerun the notebook to regenerate its current outputs.
+
+### D-033: Record focused blending and boosting experiments
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: do not claim a meaningful gain from the nested Transformer/boosting
+  blend or the shorter-history Transformer. Keep richer numeric and food-text
+  boosting variants as small-gain candidates for team review. Treat the
+  learning curve as descriptive and the 4-hour eligibility count as an audit,
+  not as evidence that the shorter-history model can use the additional meals.
+- Why: these comparisons measure whether complementary errors, richer current-
+  meal data, shorter CGM input, or more training participants help, while
+  keeping held-out participants separate from feature and blend selection.
+- Evidence: Cohort B train, 49,417 meals, 684 participants, 3 participant-
+  grouped outer folds and Transformer seeds 42/43/44. OOF RMSE (all meals,
+  mmol/L): nested blend 0.782149; full-history Transformer 0.782213; last-16
+  Transformer 0.797100; rich numeric boosting 0.807365; rich numeric plus
+  food-text boosting 0.806406; baseline boosting 0.808049. Paired participant-
+  bootstrap deltas (first minus second; 95% CI): blend vs Transformer
+  -0.0001 [-0.0006, +0.0005]; last 16 vs full history +0.0149
+  [+0.0112, +0.0196]; rich numeric boosting vs baseline -0.0007
+  [-0.0012, -0.0001]; food text vs rich numeric -0.0010
+  [-0.0015, -0.0004]. The descriptive boosting learning curve was 0.8212,
+  0.8124 and 0.8080 mmol/L using 50%, 75% and 100% of outer-training
+  participants. The 4-hour eligibility audit found 57,021 meals, 7,604 more
+  than with the 11h45 eligibility rule; the short-history model was scored only
+  on the common 49,417 meals. The run used the worktree based on
+  `0402fcf98229be9f3df4912736bb35e5d5ecf5c0`; the worktree was modified.
+
+### D-034: Regenerate and document the active model comparison
+- Date: 2026-12-13
+- Status: Proposed (for team review)
+- Commit: `0402fcf98229be9f3df4912736bb35e5d5ecf5c0` (worktree modified)
+- Decision: use the English `src/model_data_comparison.ipynb` as the
+  self-contained report for the active Cohort B train comparisons. It documents
+  the grouped evaluation protocol, all active model/input variants, horizon
+  metrics, participant-balanced scores, participant-bootstrap intervals, and
+  the positive-iAUC conditional diagnostic. Retired model variants remain out
+  of the active experiment list.
+- Why: the previous notebook narrative described historical outputs and pointed
+  to a focused runner that was not present in the current worktree. The
+  assessment-ready report should explain what is being tested and how to read
+  each comparison without implying that validation or Cohort C was used.
+- Evidence: all 10 code cells executed locally without errors on 49,417 Cohort B
+  train meals from 684 participants; no validation scores were computed. Pooled
+  OOF RMSE (mmol/L, 95% participant-bootstrap CI) was 0.759654
+  [0.743819, 0.776288] for the history Transformer, 0.781699
+  [0.764622, 0.800006] for boosting with participant history, 0.783824
+  [0.766880, 0.801641] for the three-seed combined Transformer, and 1.161880
+  [1.136389, 1.187810] for persistence. Paired history-feature deltas
+  (history-augmented model minus its baseline) were -0.024171 for the
+  Transformer (95% CI [-0.028828, -0.019905]), -0.022957 for Ridge
+  ([-0.026683, -0.019621]), and -0.026350 for boosting
+  ([-0.030141, -0.022807]). The rerun reproduces the positive-only training
+  trade-off in D-031; paired deltas and intervals are included in the notebook.
+  The worktree was based on the commit above and was uncommitted.
+
 ---
 
 ## Open questions
@@ -383,3 +764,32 @@ in them still hold, but references to code may not.
   `log1p(iAUC)`, or use a different loss. Not yet decided or measured.
   Update 2026-12-06: the direct-iAUC Transformer uses `log1p` (D-015). Still open:
   whether ridge/boosting should use it too, and whether to correct the low bias.
+- **O-11: Training on positive-iAUC meals only.** Does removing non-positive
+  examples from the Transformer training data improve prediction? The iAUC
+  filter may be used on each training fold, but never to filter held-out meals
+  for the primary RMSE because their future iAUC is unknown at prediction time.
+  Report positive-only held-out RMSE as a secondary conditional diagnostic.
+  Update 2026-12-13: classifier-based inference selection was not the intended
+  experiment; D-031 specifies the direct training-data comparison. The
+  positive-only model improves conditional positive-iAUC RMSE but worsens
+  all-meal RMSE; keep full training for the primary all-meal task.
+- **O-12: Availability and encoding of richer food/participant features.**
+  `combined_name` and eaten quantity can be tested locally under the existing
+  assumption that meal annotations are available at prediction time. Confirm
+  their actual availability with the supervisor. Do not add food-group columns
+  until their encodings are confirmed, or questionnaire metadata until its
+  collection timing is established. Update 2026-12-11: `metadata.csv` contains
+  `age_years` (at study start) and `bmi`, but no HbA1c; questionnaire timing and
+  anthropometry semantics remain unconfirmed, so these are excluded from D-029.
+- **O-13: Shorter-history eligibility.** The focused experiment audits how many
+  additional Cohort B train meals pass a strict 4-hour/17-sample history check
+  and tests 16 recent samples on the current eligible meals. Whether to train
+  with the newly eligible meals remains open until those results are reviewed;
+  comparisons must use the same held-out meals and participants.
+- **O-14: Causal residual correction by participant.** The attached exploratory
+  output reports mean RMSE changing from 0.777 to 0.766 for meals 5-19, 0.806 to
+  0.790 for meals 20-49, and 0.753 to 0.737 for meals 50+, with no change
+  (0.838) for meals 0-4. No interval or nested evaluation was supplied. Verify
+  that only matured prior-meal residuals are used and select any correction
+  strength inside the training folds before treating this as a generalization
+  gain.

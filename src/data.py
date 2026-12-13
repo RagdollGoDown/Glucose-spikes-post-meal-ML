@@ -17,7 +17,10 @@ NUTRIENT_COLUMNS = [
 ]
 CLOCK_COLUMN = 'local_minute_of_day'  # local clock time of the meal (slide 1: clock time is an input)
 DISAGREEMENT_COLUMN = 'local_time_disagreement_minutes'  # canonical vs reported eating time
-FOOD_COLUMNS = ['participant_id', 'food_record_id', 'meal_time_s', CLOCK_COLUMN] + NUTRIENT_COLUMNS
+FOOD_COLUMNS = [
+    'participant_id', 'food_record_id', 'meal_time_s', CLOCK_COLUMN,
+    'combined_name', 'eaten_quantity_in_gram',
+] + NUTRIENT_COLUMNS
 
 # Meal token layout: [nutrients..., sin(clock), cos(clock), hours before current meal, is-current flag]
 N_TOKEN_FEATURES = len(NUTRIENT_COLUMNS) + 4
@@ -36,22 +39,37 @@ def audit_meal_time_disagreement(food):
 def group_meals(food):
     """Merge food rows of one participant less than MEAL_GAP_S apart into one meal."""
     food = food.copy()
-    for c in NUTRIENT_COLUMNS + [CLOCK_COLUMN]:
+    for c in NUTRIENT_COLUMNS + [CLOCK_COLUMN, 'eaten_quantity_in_gram']:
         food[c] = pd.to_numeric(food[c], errors='coerce')   # cells are strings; audit the NaNs
     food = food.sort_values(['participant_id', 'meal_time_s'])
     new_meal = food.groupby('participant_id')['meal_time_s'].diff().fillna(np.inf) > MEAL_GAP_S
     food['meal_id'] = new_meal.cumsum()
-    return food.groupby('meal_id', as_index=False).agg(
+    grouped = food.groupby('meal_id', as_index=False).agg(
         participant_id=('participant_id', 'first'),
         split=('split', 'first'),
         meal_time_s=('meal_time_s', 'first'),
         **{CLOCK_COLUMN: (CLOCK_COLUMN, 'first')},           # clock time of the first item
         **{c: (c, 'sum') for c in NUTRIENT_COLUMNS},
+        eaten_quantity_in_gram=(
+            'eaten_quantity_in_gram',
+            lambda values: values.sum(min_count=1),
+        ),
+        combined_name=(
+            'combined_name',
+            lambda values: ' ; '.join(
+                str(value).strip()
+                for value in values
+                if pd.notna(value) and str(value).strip()
+            ),
+        ),
     )
+    return grouped
 
 
-def extract_history_window(times, values, start_time, end_time):
-    """Return (window, None) on success, or (None, reason) when the check fails."""
+def extract_history_window(times, values, start_time, end_time, history_samples=NB_SAMPLES):
+    """Return a uniformly sampled window, or (None, reason) when the quality check fails."""
+    if history_samples < 2:
+        raise ValueError("extract_history_window: history_samples must be at least 2")
     start = np.searchsorted(times, start_time)
     end = np.searchsorted(times, end_time, side='right')
 
@@ -68,7 +86,7 @@ def extract_history_window(times, values, start_time, end_time):
         return None, 'history: last reading too early'
 
     # Interpolate to 15 min increments
-    grid = np.linspace(start_time, end_time, NB_SAMPLES)
+    grid = np.linspace(start_time, end_time, history_samples)
     return np.interp(grid, raw_window_times, raw_window_values), None
 
 
@@ -94,7 +112,7 @@ def extract_target_window(times, values, meal_time):
     return np.interp(target_times, times, values), None
 
 
-def get_food_windows(glucose, meals):
+def get_food_windows(glucose, meals, history_s=HISTORY_S, history_samples=NB_SAMPLES):
     """
     Build the history and target windows for each meal.
 
@@ -108,6 +126,10 @@ def get_food_windows(glucose, meals):
     Returns:
         food_windows (dict): meal_id -> {'split', 'participant_id', 'meal_time_s', 'history_window', 'target_window'}
     """
+    if history_s <= 0:
+        raise ValueError("get_food_windows: history_s must be positive")
+    if history_samples < 2:
+        raise ValueError("get_food_windows: history_samples must be at least 2")
     food_windows = {}
     failures = Counter()
 
@@ -119,7 +141,13 @@ def get_food_windows(glucose, meals):
         for _, meal in participant_meals.iterrows():
             anchor_time = meal['anchor_time_s']
 
-            history, reason = extract_history_window(times, values, anchor_time - HISTORY_S, anchor_time)
+            history, reason = extract_history_window(
+                times,
+                values,
+                anchor_time - history_s,
+                anchor_time,
+                history_samples=history_samples,
+            )
             if reason is not None:
                 failures[reason] += 1
                 continue
@@ -144,7 +172,13 @@ def get_food_windows(glucose, meals):
     return food_windows
 
 
-def load_data(glucose_file_path, food_file_path, metadata_file_path):
+def load_data(
+    glucose_file_path,
+    food_file_path,
+    metadata_file_path,
+    history_s=HISTORY_S,
+    history_samples=NB_SAMPLES,
+):
     """
     Load glucose and meal data and build the windows for Cohort B.
 
@@ -153,6 +187,8 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path):
 
     Only meals with a valid anchor get windows (food_windows). A valid anchor is a
     glucose reading no more than 20 minutes before the meal.
+    history_s and history_samples can be overridden for controlled history-length
+    experiments; the default keeps the existing 11h45, 48-sample pipeline.
 
     Returns:
         train_meals (dict): participant_id -> DataFrame of that participant's
@@ -205,7 +241,12 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path):
 
     print(f"Failed anchor check : {len(meals_with_anchor)- len(valid_anchor_meals)}")
 
-    food_windows = get_food_windows(glucose, valid_anchor_meals)
+    food_windows = get_food_windows(
+        glucose,
+        valid_anchor_meals,
+        history_s=history_s,
+        history_samples=history_samples,
+    )
 
     print(f"Removed by history or target check : {len(valid_anchor_meals) - len(food_windows)}")
 
@@ -221,19 +262,21 @@ def load_data(glucose_file_path, food_file_path, metadata_file_path):
     return meals_by_split['train'], meals_by_split['validation'], food_windows
 
 
-def windows_to_arrays(food_windows, split):
+def windows_to_arrays(food_windows, split, history_samples=NB_SAMPLES):
     """
     Stack the windows of one split into arrays (values in mmol/L, not standardised yet).
 
     Returns:
         meal_ids (list): meal_id for each row, in the same order as X and y.
-        X (np.ndarray): history windows, shape (n, NB_SAMPLES).
+        X (np.ndarray): history windows, shape (n, history_samples).
         y (np.ndarray): target windows at +15 ... +120 min, shape (n, N_HORIZONS).
     """
+    if history_samples < 2:
+        raise ValueError("windows_to_arrays: history_samples must be at least 2")
     meal_ids = [k for k, v in food_windows.items() if v['split'] == split]
 
     if not meal_ids:
-        return meal_ids, np.empty((0, NB_SAMPLES)), np.empty((0, N_HORIZONS))
+        return meal_ids, np.empty((0, history_samples)), np.empty((0, N_HORIZONS))
 
     X = np.stack([food_windows[k]['history_window'] for k in meal_ids])
     y = np.stack([food_windows[k]['target_window'] for k in meal_ids])
@@ -377,3 +420,58 @@ def anchor_gaps(food_windows, meal_ids):
     Aligned with meal_ids. Both times are in the past, so there is no leakage."""
     gaps = [food_windows[m]['anchor_gap_s'] for m in meal_ids]
     return np.array(gaps, dtype=np.float32) / MAX_GAP_SIZE
+
+
+def participant_cgm_history_features(glucose, participant_ids, anchor_times_s):
+    """Summarise CGM mean and variability in the 24h and 7d before each anchor."""
+    participant_ids = np.asarray(participant_ids)
+    anchor_times_s = np.asarray(anchor_times_s, dtype=np.float64).reshape(-1)
+    if len(participant_ids) != len(anchor_times_s):
+        raise ValueError("participant_cgm_history_features: ids and anchors must align")
+    if not {'participant_id', 'time_s', 'glucose_mmol_L'}.issubset(glucose.columns):
+        raise ValueError("participant_cgm_history_features: glucose columns are missing")
+
+    glucose = glucose[['participant_id', 'time_s', 'glucose_mmol_L']].reset_index(drop=True)
+    times = pd.to_numeric(glucose['time_s']).to_numpy(dtype=np.float64)
+    values = pd.to_numeric(glucose['glucose_mmol_L']).to_numpy(dtype=np.float64)
+    if not np.isfinite(times).all() or not np.isfinite(values).all():
+        raise ValueError("participant_cgm_history_features: CGM times and values must be finite")
+    if not np.isfinite(anchor_times_s).all():
+        raise ValueError("participant_cgm_history_features: anchor times must be finite")
+
+    readings_by_participant = {}
+    for participant_id, group in glucose.groupby('participant_id', sort=False):
+        group_indices = group.index.to_numpy()
+        participant_times = times[group_indices]
+        participant_values = values[group_indices]
+        order = np.argsort(participant_times)
+        readings_by_participant[participant_id] = (
+            participant_times[order],
+            participant_values[order],
+        )
+
+    features = np.empty((len(participant_ids), 4), dtype=np.float32)
+    history_windows_s = (24 * 60 * 60, 7 * 24 * 60 * 60)
+    for participant_id in np.unique(participant_ids):
+        if participant_id not in readings_by_participant:
+            raise ValueError("participant_cgm_history_features: missing participant CGM data")
+        row_indices = np.flatnonzero(participant_ids == participant_id)
+        participant_times, participant_values = readings_by_participant[participant_id]
+
+        for row_index in row_indices:
+            anchor = anchor_times_s[row_index]
+            end = np.searchsorted(participant_times, anchor, side='right')
+            for window_index, window_s in enumerate(history_windows_s):
+                start = np.searchsorted(
+                    participant_times, anchor - window_s, side='left'
+                )
+                history = participant_values[start:end]
+                if len(history) < 2:
+                    raise ValueError(
+                        "participant_cgm_history_features: fewer than two past "
+                        f"readings in the {window_s}s window"
+                    )
+                feature_start = 2 * window_index
+                features[row_index, feature_start] = history.mean()
+                features[row_index, feature_start + 1] = history.std()
+    return features
