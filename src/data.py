@@ -25,6 +25,9 @@ FOOD_COLUMNS = [
 # Meal token layout: [nutrients..., sin(clock), cos(clock), hours before current meal, is-current flag]
 N_TOKEN_FEATURES = len(NUTRIENT_COLUMNS) + 4
 
+META_NUMERIC = {'age_years':None, 'bmi':None}           # fill in from data_dictionary.json
+META_CATEGORICAL = ['gender_recorded', 'smoking'] # same
+
 
 def audit_meal_time_disagreement(food):
     """Print how often the canonical and the separately reported eating times disagree (slide 4: 478 cases)."""
@@ -170,6 +173,25 @@ def get_food_windows(glucose, meals, history_s=HISTORY_S, history_samples=NB_SAM
         print(f"  {reason}: {count}")
 
     return food_windows
+
+def build_metadata_features(metadata_path, train_pids):
+    """participant_id -> feature vector. Stats and categories from training participants only."""
+    meta = pd.read_csv(metadata_path, keep_default_na=False).set_index('participant_id')
+    is_train = meta.index.isin(np.unique(train_pids))
+    cols = []
+    for c, default in META_NUMERIC.items():
+        v = pd.to_numeric(meta[c], errors='coerce')
+        fill = v[is_train].median() if default is None else default
+        filled = v.fillna(fill)
+        # standardise with the FILLED training values, so a default like 0 is on the same scale
+        mean, std = filled[is_train].mean(), filled[is_train].std() + 1e-6
+        cols.append(((filled - mean) / std).rename(c))
+        cols.append(v.isna().astype(float).rename(f'{c}_missing'))   # tells the model it was missing
+    for c in META_CATEGORICAL:
+        for cat in sorted(meta.loc[is_train, c].unique()):           # categories seen in training
+            cols.append((meta[c] == cat).astype(float).rename(f'{c}={cat}'))
+    feats = pd.concat(cols, axis=1)
+    return {pid: row.to_numpy(np.float32) for pid, row in feats.iterrows()}, list(feats.columns)
 
 
 def load_data(

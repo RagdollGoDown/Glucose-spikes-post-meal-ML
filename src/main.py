@@ -2,13 +2,15 @@ from data import (
     load_data, windows_to_arrays, extract_normalisation_stats,
     normalize, denormalize,
     meals_to_tokens, extract_token_stats, normalize_tokens,
-    meal_participants, positive_iauc, anchor_gaps, stop_mask
+    meal_participants, positive_iauc, anchor_gaps, stop_mask,
+    build_metadata_features,
 )
 from early_stopping import EarlyStopping
 from models import (
     PersistenceModel, MeanModel, RidgeRegressionModel, GradientBoostingModel,
     CGMHistTransformerModel, MealTransformerModel, CombinedTransformerModel,
-    CombinedIAUCTransformerModel, get_torch_device
+    CombinedMetaTransformerModel,
+    CombinedIAUCTransformerModel, MLPModel, count_parameters, get_torch_device
 )
 from evaluate import report_curve, report_iauc, compare_curves
 import os
@@ -49,6 +51,12 @@ def prepare_data(data_dir=DATA_DIR):
     print(f"validation: {len(validation_meal_ids)} meals, history {validation_X.shape}, target {validation_y.shape}")
     validation_pids = meal_participants(food_windows, validation_meal_ids)
     train_pids = meal_participants(food_windows, train_meal_ids)
+
+    # Participant metadata: one vector per meal (its participant's), stats from training participants only
+    meta_by_pid, meta_names = build_metadata_features(f"{data_dir}/metadata.csv", train_pids)
+    train_meta = np.stack([meta_by_pid[p] for p in train_pids])
+    validation_meta = np.stack([meta_by_pid[p] for p in validation_pids])
+    print(f"metadata features ({len(meta_names)}): {meta_names}")
 
     # Meal tokens for the same meals, in the same order.
     # Prior meals come from the dicts of ALL meals of that split, valid anchor or not.
@@ -112,6 +120,10 @@ def prepare_data(data_dir=DATA_DIR):
 
         'train_gap': train_gap, 'validation_gap': validation_gap,
 
+        # Participant metadata, aligned with the train / validation arrays
+        'train_meta': train_meta, 'validation_meta': validation_meta,
+        'meta_names': meta_names,
+
         # Participant of each train meal (same order as the train arrays), for participant-level splits
         'train_pids': train_pids,
 
@@ -134,6 +146,7 @@ def fit_predict(name, model, train_inputs, train_target, validation_inputs, **fi
         device = get_torch_device()
         device_name = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
         print(f"{name} training device: {device}{device_name}")
+        print(f"{name} trainable parameters: {count_parameters(model)}")
 
     training_start = time.perf_counter()
 
@@ -164,6 +177,13 @@ def _flat_tokens(tok):
 def _flat_combined(X, tok, gap):
     """CGM history + flattened meal tokens + gap -> one horizontal 2-D matrix for ridge / boosting."""
     return np.hstack([X, tok.reshape(len(tok), -1), gap[:, None]])
+
+def _combined_meta_inputs(d, split):
+    """Flat combined features + participant metadata, for 'train' or 'validation'."""
+    return (np.hstack([
+        _flat_combined(d[f'{split}_X'], d[f'{split}_tok'], d[f'{split}_gap']),
+        d[f'{split}_meta'],
+    ]),)
 
 def _combined_inputs(d, split):
     """Flat combined features for 'train' or 'validation'."""
@@ -334,6 +354,62 @@ def run_combined_boost(d):
     return _run_food('combined_boost', GradientBoostingModel(), d,
                      _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
 
+# ====================================================================== MLP baselines (no attention)
+
+def run_cgm_mlp(d):
+    set_seed()
+    return _run_cgm('cgm_mlp', MLPModel(n_inputs=d['train_X'].shape[1]), d)
+
+
+def run_food_mlp(d):
+    set_seed()
+    n_inputs = _flat_tokens(d['train_tok']).shape[1]
+    # Smaller hidden layers so its size matches the food Transformer (~9k parameters)
+    return _run_food_flat('food_mlp', MLPModel(n_inputs=n_inputs, hidden_1=64, hidden_2=48), d)
+
+
+def run_combined_mlp(d):
+    set_seed()
+    n_inputs = _combined_inputs(d, 'train')[0].shape[1]
+    return _run_food('combined_mlp', MLPModel(n_inputs=n_inputs), d,
+                     _combined_inputs(d, 'train'), _combined_inputs(d, 'validation'))
+
+# ====================================================================== combined + metadata
+
+def run_combined_meta_ridge(d):
+    return _run_food('combined_meta_ridge', RidgeRegressionModel(), d,
+                     _combined_meta_inputs(d, 'train'), _combined_meta_inputs(d, 'validation'))
+
+
+def run_combined_meta_boost(d):
+    return _run_food('combined_meta_boost', GradientBoostingModel(), d,
+                     _combined_meta_inputs(d, 'train'), _combined_meta_inputs(d, 'validation'))
+
+def run_combined_meta_transformer(d, model_kwargs=None, fit_kwargs=None, stop_ratio=None, stop_kwargs=None):
+    """Combined Transformer + participant metadata (person token).
+    stop_ratio / stop_kwargs: optional early stopping, see _early_stopping_split."""
+    set_seed()
+    model = CombinedMetaTransformerModel(n_features=d['train_tok'].shape[-1],
+                                         n_meta=d['train_meta'].shape[1], **(model_kwargs or {}))
+    train_inputs, train_target, stop_fit_kwargs = _early_stopping_split(
+        d, (d['train_X'], d['train_tok'], d['train_mask'], d['train_gap'], d['train_meta']),
+        d['train_dy'], stop_ratio, stop_kwargs)
+
+    return _run_food(
+        'combined_meta_transformer', model, d,
+        train_inputs=train_inputs,
+        validation_inputs=(d['validation_X'], d['validation_tok'], d['validation_mask'],
+                           d['validation_gap'], d['validation_meta']),
+        fit_kwargs={**(fit_kwargs or {}), **stop_fit_kwargs},
+        train_target=train_target,
+    )
+
+def run_combined_meta_mlp(d):
+    set_seed()
+    n_inputs = _combined_meta_inputs(d, 'train')[0].shape[1]
+    return _run_food('combined_meta_mlp', MLPModel(n_inputs=n_inputs), d,
+                     _combined_meta_inputs(d, 'train'), _combined_meta_inputs(d, 'validation'))
+
 # ==================================================================== Combined IAUC model
 
 def run_combined_iauc_ridge(d):
@@ -403,19 +479,27 @@ def main():
     # Comment out (with #) the models you don't want to run.
     # Not with a """ string: Python glues it to the next key and renames that model.
     curves = {
-        # 'persistence': run_persistence(d),
-        # 'cgm_ridge': run_cgm_ridge(d),
-        # 'cgm_boost': run_cgm_boost(d),
-        # 'cgm_transformer': run_cgm_transformer(d),
+        'persistence': run_persistence(d),
+        'cgm_ridge': run_cgm_ridge(d),
+        'cgm_boost': run_cgm_boost(d),
+        'cgm_transformer': run_cgm_transformer(d),
+        'cgm_mlp': run_cgm_mlp(d),
 
-        # 'food_mean': run_food_mean(d),
-        # 'food_ridge': run_food_ridge(d),
-        # 'food_boost': run_food_boost(d),
-        # 'food_transformer': run_food_transformer(d),
+        'food_mean': run_food_mean(d),
+        'food_ridge': run_food_ridge(d),
+        'food_boost': run_food_boost(d),
+        'food_transformer': run_food_transformer(d),
+        'food_mlp': run_food_mlp(d),
 
         'combined_ridge': run_combined_ridge(d),
         'combined_boost': run_combined_boost(d),
-        'combined_transformer': run_combined_transformer(d),
+        'combined_transformer': run_combined_transformer(d, stop_ratio=0.1),
+        'combined_mlp': run_combined_mlp(d),
+
+        'combined_meta_ridge': run_combined_meta_ridge(d),
+        'combined_meta_boost': run_combined_meta_boost(d),
+        'combined_meta_mlp': run_combined_meta_mlp(d),
+        'combined_meta_transformer': run_combined_meta_transformer(d, stop_ratio=0.1),
     }
 
     # Direct iAUC models: one number per meal (mmol*h/L)
@@ -434,10 +518,27 @@ def main():
 
     # Paired comparisons on the same meals (CI containing 0 = no clear difference)
     print("--------------------------------------------------------------------paired comparisons")
-    pairs = [('cgm_transformer', 'cgm_boost'), ('food_transformer', 'food_boost'),
-             ('food_boost', 'food_mean'), ('cgm_transformer', 'food_transformer'),
-             ('combined_transformer', 'cgm_transformer'),
-    ('combined_transformer', 'food_transformer'), ('combined_transformer', 'combined_boost'), ('combined_boost', 'cgm_boost')]
+    pairs = [
+        ('cgm_transformer', 'cgm_boost'),
+        ('food_transformer', 'food_boost'),
+        ('food_boost', 'food_mean'),
+        ('cgm_transformer', 'food_transformer'),
+        ('combined_transformer', 'cgm_transformer'),
+        ('combined_transformer', 'food_transformer'),
+        ('combined_transformer', 'combined_boost'),
+        ('combined_boost', 'cgm_boost'),
+        # Transformer vs MLP: same inputs and training, only attention differs
+        ('cgm_transformer', 'cgm_mlp'),
+        ('food_transformer', 'food_mlp'),
+        ('combined_transformer', 'combined_mlp'),
+        ('combined_mlp', 'combined_boost'),
+        # Does participant metadata help? Same model, with vs without
+        ('combined_meta_ridge', 'combined_ridge'),
+        ('combined_meta_boost', 'combined_boost'),
+        ('combined_meta_mlp', 'combined_mlp'),
+        ('combined_meta_transformer', 'combined_transformer'),
+        ('combined_meta_transformer', 'combined_meta_boost'),
+    ]
     for a, b in pairs:
         if a in curves and b in curves:
             compare_curves(a, curves[a], b, curves[b], d['validation_y'], d['validation_pids'])
