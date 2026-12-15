@@ -717,6 +717,24 @@ bottom. Entries are never deleted: a replaced decision is marked
 - Evidence: not measured; this gates the experiments and does not change or
   re-score the existing model comparisons.
 
+### D-037: Expand the active comparison across CGM, meal, and combined inputs
+- Date: 2026-12-15
+- Status: Proposed (for team review)
+- Commit: pending
+- Decision: add the existing CGM-only, meal-only, and combined MLP baselines to
+  `src/model_data_comparison.ipynb`, and compare them with the existing Ridge,
+  boosting, and Transformer variants over the same input family. Also add the
+  missing CGM-only and meal-only Ridge, boosting, Transformer, and meal-mean
+  baselines. Keep direct-iAUC models out because they have a one-number target,
+  and keep metadata models out because their meal-time availability remains
+  unconfirmed.
+- Why: the previous active notebook compared only combined tabular baselines and
+  combined Transformers, so it did not measure the contribution of each input
+  family or the effect of replacing attention with a feed-forward network.
+- Evidence: not measured yet. The notebook must be rerun to produce comparable
+  out-of-fold scores; existing saved outputs predate these additions and must
+  not be interpreted as results for the expanded comparison.
+
 ---
 
 ## Open questions
