@@ -223,3 +223,9 @@ transformer_data/
 results/
 
 
+# macOS
+.DS_Store
+
+# Model checkpoints and saved predictions (per-meal predictions are participant-level data)
+*.pt
+*.npz

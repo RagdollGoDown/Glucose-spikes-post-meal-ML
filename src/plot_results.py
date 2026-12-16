@@ -1,5 +1,5 @@
 """
-Figures for the presentation, built from one or more main.py logs.
+Figures built from one or more main.py logs.
 
 Usage:
     python plot_results.py results_2026-11-30.log results_combined.log --out figures

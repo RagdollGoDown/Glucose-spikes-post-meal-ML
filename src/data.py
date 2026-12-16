@@ -15,7 +15,7 @@ NUTRIENT_COLUMNS = [
     'energy_kcal_eaten', 'carb_eaten', 'fat_eaten', 'protein_eaten',
     'fiber_eaten', 'sugar_eaten', 'alcohol_eaten',
 ]
-CLOCK_COLUMN = 'local_minute_of_day'  # local clock time of the meal (slide 1: clock time is an input)
+CLOCK_COLUMN = 'local_minute_of_day'  # local clock time of the meal (a model input)
 DISAGREEMENT_COLUMN = 'local_time_disagreement_minutes'  # canonical vs reported eating time
 FOOD_COLUMNS = [
     'participant_id', 'food_record_id', 'meal_time_s', CLOCK_COLUMN,
@@ -25,12 +25,12 @@ FOOD_COLUMNS = [
 # Meal token layout: [nutrients..., sin(clock), cos(clock), hours before current meal, is-current flag]
 N_TOKEN_FEATURES = len(NUTRIENT_COLUMNS) + 4
 
-META_NUMERIC = {'age_years':None, 'bmi':None}           # fill in from data_dictionary.json
-META_CATEGORICAL = ['gender_recorded', 'smoking'] # same
+META_NUMERIC = {'age_years':None, 'bmi':None}           # value used for missing entries; None = training median
+META_CATEGORICAL = ['gender_recorded', 'smoking'] # one-hot, categories seen in training
 
 
 def audit_meal_time_disagreement(food):
-    """Print how often the canonical and the separately reported eating times disagree (slide 4: 478 cases)."""
+    """Print how often the canonical and the separately reported eating times disagree (478 cases)."""
     if DISAGREEMENT_COLUMN not in food.columns:
         print(f"Meal-time audit: column '{DISAGREEMENT_COLUMN}' not found, check data_dictionary.json")
         return
@@ -410,7 +410,7 @@ def stop_mask(pids, ratio, seed=42):
 
 def positive_iauc(curve, baseline):
     """
-    Positive incremental area under the curve over 0-120 min, in mmol*h/L (slides 2-3).
+    Positive incremental area under the curve over 0-120 min, in mmol*h/L.
 
     The curve starts with the baseline point at t = 0, then the 8 values at +15 ... +120 min.
     Only area above the baseline counts. Where a linear segment crosses the baseline, the exact

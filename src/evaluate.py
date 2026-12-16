@@ -77,7 +77,7 @@ def _fmt(values):
 
 def report_curve(name, pred, true, pids, meal_in_target):
     """
-    Curve metrics in mmol/L (slide 5): RMSE and MAE overall and per horizon,
+    Curve metrics in mmol/L: RMSE and MAE overall and per horizon,
     meal-pooled and participant-balanced, with 95% participant-bootstrap CIs,
     plus RMSE on meals with no other meal in the target window.
     """
@@ -104,7 +104,7 @@ def report_curve(name, pred, true, pids, meal_in_target):
 
 def report_iauc(name, pred, true, pids):
     """
-    Positive iAUC metrics in mmol*h/L (slide 5): MAE and signed bias (pred - true),
+    Positive iAUC metrics in mmol*h/L: MAE and signed bias (pred - true),
     pooled and participant-balanced, with 95% participant-bootstrap CIs.
     """
     err = pred - true
