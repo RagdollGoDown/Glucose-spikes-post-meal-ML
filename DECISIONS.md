@@ -759,6 +759,30 @@ bottom. Entries are never deleted: a replaced decision is marked
   out-of-fold scores; existing saved outputs predate these additions and must
   not be interpreted as results for the expanded comparison.
 
+### D-038: Add the combined MLP with past-participant CGM summaries
+- Date: 2026-12-16
+- Status: Proposed (for team review)
+- Commit: 6b97508 plus an uncommitted notebook change (separate rerun)
+- Decision: report a combined MLP with the past-participant CGM summaries of
+  D-029 (`combined_mlp_participant_history`: `kind='mlp'`, `input='combined'`,
+  `participant_history=True`), so every model type in the input comparison has
+  this variant. It was run separately: `EXPERIMENTS` restricted to
+  `combined_mlp` and the new variant, no ensembles; folds, seed 42, epochs,
+  early-stopping split and scalers unchanged. Figures keep the saved notebook
+  value for `combined_mlp` and add only the new variant from the rerun
+  (`src/plot_cv_comparison.py`; aggregates in `results/model_data_comparison/`).
+- Why: the saved comparison had the summaries for ridge, boosting and the
+  Transformer, but not the MLP, so the MLP column was incomplete.
+- Evidence: Cohort B train, 3 participant folds (RTX 3070 Laptop, torch
+  2.15.0+cu132, scikit-learn 1.9.1). Reproduction check: rerun `combined_mlp`
+  fold RMSE 0.7910 / 0.8226 / 0.8178, mean 0.8105, vs saved 0.7935 / 0.8191 /
+  0.8219, mean 0.8115. New variant: fold RMSE 0.7662 / 0.7833 / 0.7912, mean CV
+  RMSE 0.7803 (fold SD 0.0128), participant-balanced 0.7571. Paired difference
+  versus `combined_mlp` from the same rerun: -0.0303 mmol/L (95% participant
+  bootstrap CI [-0.0347, -0.0262]); participant-balanced -0.0303
+  ([-0.0339, -0.0268]). The figure mixes runs for this one bar; its gap to the
+  saved `combined_mlp` (0.0312) is close to the paired difference.
+
 ---
 
 ## Open questions
