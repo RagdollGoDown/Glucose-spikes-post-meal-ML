@@ -117,13 +117,127 @@ def fig_mean_rmse_by_input(summary, out):
     _save(fig, out, 'cv_mean_rmse_by_model.png')
 
 
+# Paired differences (variant minus reference, mmol/L) with 95% paired participant-bootstrap CI
+# (2000 resamples), combined Transformer. Hard-coded from the saved bootstrap table of
+# model_data_comparison.ipynb (cell 16, `bootstrap_comparisons`), rounded to 4 decimals.
+# "current" = combined Transformer with the default settings; ensembles average seeds 42-44.
+TRANSFORMER_REFINEMENTS = [
+    # (variant, reference, difference, CI low, CI high)
+    ('Optuna hyperparameters',  'current, 3-seed ens.', -0.0011, -0.0023, +0.0002),
+    ('MLP readout head',        'current, 3-seed ens.', +0.0006, -0.0005, +0.0018),
+    ('Recent-glucose features', 'current, 3-seed ens.', -0.0003, -0.0017, +0.0013),
+    ('3-seed ensemble',         'current, seed 42 only', -0.0055, -0.0070, -0.0041),
+]
+
+
+def fig_transformer_refinements(out, limit=0.008):
+    """Forest plot of paired RMSE differences, sized for one IEEE column (no title: caption in LaTeX)."""
+    # Exact figure size ('standard' bbox, not the style's 'tight'), small fonts for a 3.5 in column
+    small = {'font.size': 7, 'axes.labelsize': 7, 'xtick.labelsize': 6.5, 'ytick.labelsize': 7,
+             'savefig.bbox': 'standard'}
+    with plt.rc_context(small):
+        fig, ax = plt.subplots(figsize=(3.5, 1.8), layout='constrained')
+        ax.axvspan(-limit, 0, color=INPUT_COLOURS['combined'], alpha=0.07, lw=0)
+        ax.axvline(0, color=TEXT_2, ls='--', lw=0.9)
+        for y, (_, _, diff, lo, hi) in enumerate(TRANSFORMER_REFINEMENTS):
+            colour = INPUT_COLOURS['combined'] if (lo > 0 or hi < 0) else NEUTRAL   # CI excludes 0
+            ax.plot([lo, hi], [y, y], color=colour, lw=1.6, solid_capstyle='round')
+            ax.plot(diff, y, 'o', color=colour, ms=4.5, markeredgecolor='white', markeredgewidth=0.8)
+        # Two-line labels: what changed, then what it is paired with
+        labels = [f'{variant}\nvs {reference}' for variant, reference, *_ in TRANSFORMER_REFINEMENTS]
+        ax.set_yticks(range(len(TRANSFORMER_REFINEMENTS)), labels, linespacing=1.0)
+        ax.set_ylim(len(TRANSFORMER_REFINEMENTS) - 0.5, -0.5)   # first row on top
+        ax.set_xlim(-limit, limit)
+        ax.set_xticks(np.arange(-limit, limit + 1e-9, 0.004))
+        ax.xaxis.set_major_formatter(lambda v, _: f'{v:+.3f}' if abs(v) > 1e-12 else '0')
+        ax.set_xlabel('Change in mean RMSE vs reference (mmol/L)')
+        ax.grid(axis='y', visible=False)
+        ax.tick_params(axis='y', length=0)
+        for ext in ('png', 'pdf'):
+            path = os.path.join(out, f'cv_transformer_refinements.{ext}')
+            fig.savefig(path, dpi=300)
+            print('wrote', path)
+        plt.close(fig)
+
+
+# Positive iAUC: predicted directly vs derived from the predicted curve (combined inputs).
+IAUC_METHODS = {   # method -> (legend label, colour)
+    'direct_raw':  ('Direct, raw target',   '#b39ddb'),
+    'direct_log':  ('Direct, log1p target', '#7e57c2'),
+    'curve':       ('From predicted curve', INPUT_COLOURS['combined']),
+}
+# PLACEHOLDER VALUES, NOT RESULTS: only to preview the layout until the CV iAUC run exists.
+# (model, method, MAE pooled, 95% CI low, 95% CI high), mmol*h/L
+MOCK_IAUC = [
+    ('Ridge',       'direct_raw', 0.68, 0.665, 0.695),
+    ('Ridge',       'direct_log', 0.64, 0.625, 0.655),
+    ('Ridge',       'curve',      0.62, 0.605, 0.635),
+    ('Boosting',    'direct_raw', 0.63, 0.615, 0.645),
+    ('Boosting',    'direct_log', 0.60, 0.585, 0.615),
+    ('Boosting',    'curve',      0.59, 0.575, 0.605),
+    ('Transformer', 'direct_log', 0.59, 0.575, 0.605),
+    ('Transformer', 'curve',      0.60, 0.585, 0.615),
+]
+# Predicting iAUC = 0 (flat persistence curve) gives MAE = mean observed iAUC:
+# 1.1156 mmol*h/L over the 49,417 Cohort B train meals (notebook cell 11).
+IAUC_ZERO_MAE = 1.1156
+
+
+def fig_iauc_direct_vs_curve(rows, out, mock=False, zero_mae=IAUC_ZERO_MAE):
+    """Positive-iAUC MAE per model: direct prediction(s) next to the curve-derived value, 95% CI.
+    rows: (model, method in IAUC_METHODS, MAE, CI low, CI high); zero_mae: MAE of predicting 0.
+    Also called from model_data_comparison.ipynb (last section) with the real CV values.
+    One IEEE column, no title (caption in LaTeX). mock=True watermarks it and adds _MOCK to the name."""
+    small = {'font.size': 7, 'axes.labelsize': 7, 'xtick.labelsize': 7, 'ytick.labelsize': 6.5,
+             'savefig.bbox': 'standard'}
+    models = list(dict.fromkeys(r[0] for r in rows))           # keep first-seen order
+    width = 0.8 / len(IAUC_METHODS)
+    with plt.rc_context(small):
+        fig, ax = plt.subplots(figsize=(3.5, 2.2), layout='constrained')
+        for j, model in enumerate(models):
+            group = [r for r in rows if r[0] == model]
+            for i, (_, method, v, lo, hi) in enumerate(group):   # centre the bars of each group
+                xpos = j + (i - (len(group) - 1) / 2) * width
+                ax.bar(xpos, v, width, color=IAUC_METHODS[method][1], edgecolor='white', linewidth=1)
+                ax.errorbar(xpos, v, yerr=[[v - lo], [hi - v]], fmt='none', ecolor=TEXT,
+                            elinewidth=0.9, capsize=2)
+        ax.axhline(zero_mae, color=NEUTRAL, ls='--', lw=1)
+        ax.text(len(models) - 0.55, zero_mae, f'Predict iAUC = 0: {zero_mae:.3f}',
+                ha='right', va='bottom', color=TEXT_2, fontsize=6)
+        ax.set_ylim(0, zero_mae * 1.12)
+        ax.set_xlim(-0.55, len(models) - 0.45)
+        ax.set_xticks(range(len(models)), models)
+        ax.set_ylabel('Positive iAUC MAE (mmol·h/L)')
+        ax.grid(axis='x', visible=False)
+        used = [m for m in IAUC_METHODS if any(r[1] == m for r in rows)]
+        # Legend above the axes, so it never covers bars or the reference line
+        ax.legend(handles=[Patch(color=IAUC_METHODS[m][1], label=IAUC_METHODS[m][0]) for m in used],
+                  loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=len(used), fontsize=6,
+                  handlelength=1.2, columnspacing=0.9, borderaxespad=0.2)
+        name = 'cv_iauc_direct_vs_curve'
+        if mock:
+            ax.text(0.5, 0.45, 'MOCK DATA', transform=ax.transAxes, ha='center', va='center',
+                    fontsize=26, color='#d62728', alpha=0.25, rotation=20, fontweight='bold')
+            name += '_MOCK'
+        for ext in (('png',) if mock else ('png', 'pdf')):
+            path = os.path.join(out, f'{name}.{ext}')
+            fig.savefig(path, dpi=300)
+            print('wrote', path)
+        plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=str(REPO_ROOT / 'src' / 'figures_cv'))
+    ap.add_argument('--mock-iauc', action='store_true',
+                    help='also draw the iAUC figure with placeholder values (layout preview only)')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     fig_transformer_by_horizon(read_table('rmse_by_horizon.csv'), args.out)
     fig_mean_rmse_by_input(read_summary(), args.out)
+    fig_transformer_refinements(args.out)
+    if args.mock_iauc:
+        fig_iauc_direct_vs_curve(MOCK_IAUC, args.out, mock=True)
 
 
 if __name__ == '__main__':
