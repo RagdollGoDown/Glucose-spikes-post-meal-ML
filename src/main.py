@@ -19,7 +19,8 @@ import time
 import torch
 import numpy as np
 
-DATA_DIR = "transformer_data"
+# Data folder at the repository root, whatever the working directory
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "transformer_data")
 SEED = 42
 
 
@@ -66,14 +67,14 @@ def prepare_data(data_dir=DATA_DIR):
     print(f"meal tokens: train {train_tok.shape}, validation {validation_tok.shape}")
     print(f"validation meals followed by another meal within 2 h: {validation_meal_in_target.mean():.1%}")
 
-    # Pre-meal baseline = last history value (anchor reading, past-only, slide 2 notes)
+    # Pre-meal baseline = last history value (anchor reading, past-only)
     train_baseline, validation_baseline = train_X[:, -1], validation_X[:, -1]
 
     # Food models predict the glucose CHANGE from the baseline; the baseline is added back
-    # before evaluation, so every model is scored on absolute glucose (slide 2 notes)
+    # before evaluation, so every model is scored on absolute glucose
     train_dy = train_y - train_baseline[:, None]
 
-    # Secondary target: positive iAUC over 0-120 min, mmol*h/L (slides 2-3)
+    # Secondary target: positive iAUC over 0-120 min, mmol*h/L
     train_iauc = positive_iauc(train_y, train_baseline)
     validation_iauc = positive_iauc(validation_y, validation_baseline)
     print(f"observed positive iAUC (mmol*h/L): train mean {train_iauc.mean():.3f}, "
@@ -234,7 +235,7 @@ def _run_food_flat(name, model, d):
 
 
 def _run_iauc(name, model, d, train_inputs, validation_inputs, log_target=False):
-    """Direct iAUC models: predict positive iAUC as one number (slide 2).
+    """Direct iAUC models: predict positive iAUC as one number.
     With log_target, the model is trained on standardised log1p(iAUC) and its predictions
     are mapped back with expm1, so it is scored in mmol*h/L like every other model."""
     if log_target:

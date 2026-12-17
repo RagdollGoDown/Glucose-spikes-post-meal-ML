@@ -2,9 +2,13 @@
 
 Research project (EPFL CS-433): predict post-meal glucose (+15 ... +120 min) from
 CGM history and meal nutrients, comparing persistence, ridge, boosting and a
-compact Transformer. Pipeline code lives in `src/` (`data.py`, `models.py`,
-`train.py`, `evaluate.py`); run scripts from the repo root, e.g.
-`python -m src.train`, in the `glucose` conda environment.
+compact Transformer (plus an MLP). Code lives in `src/`: `data.py`, `models.py`,
+`evaluate.py` and `early_stopping.py` hold the pipeline; `main.py` is the
+train/validation runner; the report results come from the cross-validation
+notebooks `model_data_comparison.ipynb` and `iauc_comparison.ipynb`, and the report
+figures from `plot_cv_comparison.py`. Run the notebooks and `main.py` from `src/`, in
+the `glucose` conda environment. The data folder is `transformer_data/` at the repo
+root.
 
 ## Decision log
 
@@ -35,6 +39,7 @@ need an entry.
 
 ## Results hygiene
 
-- Do not overwrite `results/transformer.pt` during experiments: pass `--out` /
-  `--checkpoint` with a separate path.
+- The saved outputs of `model_data_comparison.ipynb` and `iauc_comparison.ipynb` are
+  the evidence for the report numbers: do not rerun or overwrite them during
+  experiments; work on a copy of the notebook instead.
 - Report results together with the commit they came from.

@@ -203,7 +203,6 @@ bottom. Entries are never deleted: a replaced decision is marked
 - Evidence: not measured. The difference between the two sets of statistics has not
   been computed.
 
-<<<<<<< HEAD
 ### D-012: Optional early stopping for the combined Transformer
 - Date: 2026-12-05
 - Status: Superseded by D-013 (was: Proposed; the code was removed before review)
@@ -306,7 +305,7 @@ bottom. Entries are never deleted: a replaced decision is marked
   runs (D-015) still had a decreasing train loss at epoch 20, so 10 epochs likely
   under-trains the Transformers relative to ridge/boosting.
 - Evidence: not measured at 10 epochs.
-=======
+
 ### D-017: Seed argument for the Transformer runners; tuning averages 2 seeds
 - Date: 2026-12-06
 - Status: Proposed (for team review). Amends D-013 (early stopping on a train
@@ -328,11 +327,12 @@ bottom. Entries are never deleted: a replaced decision is marked
   optimistic, and validation was already used to narrow the search space after study 1.
 - Evidence: synthetic data only (1 epoch): same seed gives identical predictions, seed 43
   differs, default equals seed 42. Seed spread on the real data not measured yet.
->>>>>>> tune-params
 
-### D-017: Internal participant-level comparisons for model and input changes
+### D-017b: Internal participant-level comparisons for model and input changes
 - Date: 2026-12-09
 - Status: Proposed (for team review)
+- Note: numbered D-017 until 2026-12-16, which duplicated the seed entry above;
+  renamed D-017b when the merge conflict was resolved. Content unchanged.
 - Commit: pending
 - Decision: use `src/model_data_comparison.ipynb` to screen model heads, target
   scaling, and past-only CGM summary features with grouped cross-validation on
