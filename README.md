@@ -53,6 +53,10 @@ A GPU is used when available (CUDA); everything also runs on CPU, more slowly.
 
 ### Data
 
+The data was provided by the lab hosting this project, the
+[Digital Epidemiology Lab](https://www.digitalepidemiologylab.org/). It is not public and is not
+distributed with this repository.
+
 Place the data folder (not distributed) at the repository root as `transformer_data/`,
 containing `glucose.csv`, `food.csv` and `metadata.csv`. Every script and notebook reads
 it from there; the folder is git-ignored. Run the notebooks with `src/` as the working
