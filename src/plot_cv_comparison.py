@@ -120,13 +120,13 @@ def fig_mean_rmse_by_input(summary, out):
 # Paired differences (variant minus reference, mmol/L) with 95% paired participant-bootstrap CI
 # (2000 resamples), combined Transformer. Hard-coded from the saved bootstrap table of
 # model_data_comparison.ipynb (cell 16, `bootstrap_comparisons`), rounded to 4 decimals.
-# "current" = combined Transformer with the default settings; ensembles average seeds 42-44.
+# "base" = combined Transformer with the default settings; ensembles average seeds 42-44.
 TRANSFORMER_REFINEMENTS = [
     # (variant, reference, difference, CI low, CI high)
-    ('Optuna hyperparameters',  'current, 3-seed ens.', -0.0011, -0.0023, +0.0002),
-    ('MLP readout head',        'current, 3-seed ens.', +0.0006, -0.0005, +0.0018),
-    ('Recent-glucose features', 'current, 3-seed ens.', -0.0003, -0.0017, +0.0013),
-    ('3-seed ensemble',         'current, seed 42 only', -0.0055, -0.0070, -0.0041),
+    ('Optuna hyperparameters',  'base, 3-seed ens.', -0.0011, -0.0023, +0.0002),
+    ('MLP readout head',        'base, 3-seed ens.', +0.0006, -0.0005, +0.0018),
+    ('Recent-glucose features', 'base, 3-seed ens.', -0.0003, -0.0017, +0.0013),
+    ('3-seed ensemble',         'base, seed 42 only', -0.0055, -0.0070, -0.0041),
 ]
 
 
@@ -150,7 +150,10 @@ def fig_transformer_refinements(out, limit=0.008):
         ax.set_xlim(-limit, limit)
         ax.set_xticks(np.arange(-limit, limit + 1e-9, 0.004))
         ax.xaxis.set_major_formatter(lambda v, _: f'{v:+.3f}' if abs(v) > 1e-12 else '0')
-        ax.set_xlabel('Change in mean RMSE vs reference (mmol/L)')
+        ax.set_xlabel('Change in mean RMSE (variant - reference, mmol/L)\n'
+                      'Negative values favor the variant')
+        ax.text(0, 1.04, 'Paired 95% participant-bootstrap CI',
+                transform=ax.transAxes, ha='left', va='bottom', fontsize=6.5, color=TEXT_2)
         ax.grid(axis='y', visible=False)
         ax.tick_params(axis='y', length=0)
         for ext in ('png', 'pdf'):
